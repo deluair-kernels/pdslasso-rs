@@ -1,13 +1,13 @@
 //! Rigorous plugin Lasso (`rlasso`) implementing Belloni-Chernozhukov-Hansen (2012, 2014)
 //! with homoskedastic, heteroskedastic, and cluster-robust loadings, X-independent
 //! asymptotic penalties, Chernozhukov-Chetverikov-Kato Gaussian multiplier bootstrap
-//! sup-score quantiles, and Post-Lasso OLS.
+//! sup-score quantiles, shared SoA `PreparedX` reuse, and Post-Lasso OLS.
 
 use crate::error::{PdslassoError, Result};
-use crate::lasso::{LassoConfig, LassoFit, LassoMethod, PreparedDesign};
+use crate::lasso::{LassoConfig, LassoFit, LassoMethod, PreparedDesign, PreparedX};
 use crate::linalg::{
-    absorb_hdfe, norm2_sq, norm_ppf, ols_fit, partial_out_controls, remap_ids, validate_clusters,
-    validate_xy, SplitMix64,
+    absorb_hdfe, dot, norm2_sq, norm_ppf, ols_fit, partial_out_controls, remap_ids,
+    validate_clusters, validate_xy, SplitMix64,
 };
 
 /// Loading / score variance structure for `rlasso`.
@@ -201,19 +201,43 @@ pub fn fit_rlasso(
         });
     }
 
-    let sqrt_w: Vec<f64> = match weights {
-        Some(w) => {
-            if w.len() != n {
-                return Err(PdslassoError::DimensionMismatch {
-                    expected: n,
-                    got: w.len(),
-                    context: "rlasso weights".to_string(),
-                });
-            }
-            w.iter().map(|&wi| wi.sqrt()).collect()
-        }
-        None => vec![1.0; n],
-    };
+    let px = PreparedX::build(
+        &x_work,
+        n,
+        weights,
+        effective_intercept,
+        config.standardize,
+        None,
+    )?;
+    fit_rlasso_with_prepared_x(
+        &px,
+        &x_work,
+        &y_work,
+        weights,
+        clusters,
+        config,
+        effective_intercept,
+        gamma,
+        None,
+    )
+}
+
+/// Internal fast-path `rlasso` reusing a pre-built SoA `PreparedX` across multiple equations
+/// (e.g. `Y ~ X` and `D_k ~ X` in `dsregress` / `poregress`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fit_rlasso_with_prepared_x(
+    px: &PreparedX,
+    x_orig: &[Vec<f64>],
+    y_work: &[f64],
+    weights: Option<&[f64]>,
+    clusters: Option<&[usize]>,
+    config: &RlassoConfig,
+    effective_intercept: bool,
+    gamma: f64,
+    threads: Option<usize>,
+) -> Result<RlassoResult> {
+    let n = px.n;
+    let p = px.p;
 
     let base_lcfg = LassoConfig {
         method: LassoMethod::ElasticNet { alpha: 1.0 },
@@ -225,31 +249,25 @@ pub fn fit_rlasso(
         penalty_loadings: None,
         post_ols: true,
     };
-    let mut prep = PreparedDesign::build(&x_work, &y_work, weights, &base_lcfg, None)?;
+    let mut prep = PreparedDesign::from_prepared_x(px, y_work, weights, &base_lcfg, None, threads)?;
     let w_sum = prep.w_sum();
 
-    // Initial residual estimate via top-k correlation screening (BCH 2012/2014 pilot)
-    let mut e_cur = initial_pilot_residuals(&prep.xw, &prep.yw, n, p)?;
+    // Initial residual estimate via top-k correlation screening using already-computed xty
+    let mut e_cur = initial_pilot_residuals(px, &prep.yw, &prep.xty, n, p)?;
 
     let mapped_clusters: Option<(Vec<usize>, usize)> = match clusters {
         Some(cl) if config.score_mode == RlassoScoreMode::Cluster => Some(remap_ids(cl)),
         _ => None,
     };
 
-    // Effective number of active candidate columns (non-degenerate variance)
-    let p_eff = prep
-        .xw
-        .iter()
-        .filter(|col| norm2_sq(col) > 1e-13)
-        .count()
-        .max(1);
-
+    let p_eff = px.p_eff;
     let mut loadings = compute_loadings(
-        &prep.xw,
+        px,
         &e_cur,
         w_sum,
         config.score_mode,
         mapped_clusters.as_ref(),
+        threads,
     );
 
     let mut final_fit: Option<LassoFit> = None;
@@ -258,7 +276,7 @@ pub fn fit_rlasso(
     let mut loading_iters = 0usize;
     let mut prev_active: Option<Vec<usize>> = None;
     let mut beta_warm = vec![0.0; p];
-    let mut r_warm = prep.yw.clone();
+    let mut r_warm = Vec::new();
     let tail_prob = 1.0 - gamma / (2.0 * (p_eff as f64));
     let asym_crit = norm_ppf(tail_prob.clamp(0.5 + 1e-12, 1.0 - 1e-15))?;
 
@@ -268,7 +286,7 @@ pub fn fit_rlasso(
         let crit = match config.penalty_mode {
             RlassoPenaltyMode::XIndependent => asym_crit,
             RlassoPenaltyMode::XDependentBootstrap => multiplier_bootstrap_quantile(
-                &prep.xw,
+                px,
                 &e_cur,
                 &loadings,
                 w_sum,
@@ -285,34 +303,34 @@ pub fn fit_rlasso(
             lambda_cd,
             &mut beta_warm,
             &mut r_warm,
-            &x_work,
-            &y_work,
+            x_orig,
+            y_work,
             weights,
             &base_lcfg,
         )?;
 
-        let next_e: Vec<f64> = if config.post_ols_update {
-            fit.post_residuals
-                .as_ref()
-                .unwrap_or(&fit.residuals)
+        let src_res = if config.post_ols_update {
+            fit.post_residuals.as_ref().unwrap_or(&fit.residuals)
+        } else {
+            &fit.residuals
+        };
+        let next_e: Vec<f64> = if weights.is_some() {
+            src_res
                 .iter()
-                .zip(sqrt_w.iter())
+                .zip(px.sqrt_w.iter())
                 .map(|(&ri, &sw)| ri * sw)
                 .collect()
         } else {
-            fit.residuals
-                .iter()
-                .zip(sqrt_w.iter())
-                .map(|(&ri, &sw)| ri * sw)
-                .collect()
+            src_res.clone()
         };
 
         let next_loadings = compute_loadings(
-            &prep.xw,
+            px,
             &next_e,
             w_sum,
             config.score_mode,
             mapped_clusters.as_ref(),
+            threads,
         );
 
         let mut max_rel_change = 0.0f64;
@@ -361,8 +379,9 @@ pub fn fit_rlasso(
 }
 
 fn initial_pilot_residuals(
-    x_std: &[Vec<f64>],
+    px: &PreparedX,
     y_cent: &[f64],
+    xty: &[f64],
     n: usize,
     p: usize,
 ) -> Result<Vec<f64>> {
@@ -372,19 +391,18 @@ fn initial_pilot_residuals(
     }
     let mut corrs: Vec<(usize, f64)> = (0..p)
         .filter_map(|j| {
-            let xx = norm2_sq(&x_std[j]);
-            if xx <= 1e-13 {
+            let cn = px.col_norm[j];
+            if cn <= 1e-12 {
                 return None;
             }
-            let xy = crate::linalg::dot(&x_std[j], y_cent);
-            Some((j, xy.abs() / xx.sqrt()))
+            Some((j, xty[j].abs() / cn))
         })
         .collect();
     corrs.sort_by(|a, b| b.1.total_cmp(&a.1));
     let top_cols: Vec<Vec<f64>> = corrs
         .into_iter()
         .take(k_pilot)
-        .map(|(j, _)| x_std[j].clone())
+        .map(|(j, _)| px.col(j).to_vec())
         .collect();
     if top_cols.is_empty() {
         return Ok(y_cent.to_vec());
@@ -393,14 +411,46 @@ fn initial_pilot_residuals(
     Ok(ols.residuals)
 }
 
+#[inline]
+fn sum_sq_prod(a: &[f64], b: &[f64]) -> f64 {
+    let len = a.len().min(b.len());
+    let a = &a[..len];
+    let b = &b[..len];
+    let mut s0 = 0.0;
+    let mut s1 = 0.0;
+    let mut s2 = 0.0;
+    let mut s3 = 0.0;
+    let mut i = 0usize;
+    let limit = len & !3;
+    while i < limit {
+        let p0 = a[i] * b[i];
+        let p1 = a[i + 1] * b[i + 1];
+        let p2 = a[i + 2] * b[i + 2];
+        let p3 = a[i + 3] * b[i + 3];
+        s0 += p0 * p0;
+        s1 += p1 * p1;
+        s2 += p2 * p2;
+        s3 += p3 * p3;
+        i += 4;
+    }
+    let mut tail = 0.0;
+    while i < len {
+        let p = a[i] * b[i];
+        tail += p * p;
+        i += 1;
+    }
+    (s0 + s1) + (s2 + s3) + tail
+}
+
 fn compute_loadings(
-    x_std: &[Vec<f64>],
+    px: &PreparedX,
     e: &[f64],
     w_sum: f64,
     mode: RlassoScoreMode,
     clusters: Option<&(Vec<usize>, usize)>,
+    threads: Option<usize>,
 ) -> Vec<f64> {
-    let p = x_std.len();
+    let p = px.p;
     let n = e.len();
     let inv_w = 1.0 / w_sum;
     let mut out = vec![1.0; p];
@@ -408,33 +458,60 @@ fn compute_loadings(
     match mode {
         RlassoScoreMode::Homoskedastic => {
             let sigma = (norm2_sq(e) * inv_w).sqrt().max(1e-12);
-            for j in 0..p {
-                let x_sd = (norm2_sq(&x_std[j]) * inv_w).sqrt();
-                out[j] = (sigma * x_sd).max(1e-12);
+            for (j, slot) in out.iter_mut().enumerate() {
+                *slot = (sigma * px.col_norm[j]).max(1e-12);
             }
         }
         RlassoScoreMode::Heteroskedastic => {
-            for j in 0..p {
-                let xj = &x_std[j];
-                let mut acc = 0.0;
-                for i in 0..n {
-                    let xe = xj[i] * e[i];
-                    acc += xe * xe;
+            let n_threads = if n * p >= 120_000 {
+                threads
+                    .unwrap_or_else(|| {
+                        std::thread::available_parallelism()
+                            .map(|t| t.get())
+                            .unwrap_or(1)
+                    })
+                    .max(1)
+                    .min(p.max(1))
+            } else {
+                1
+            };
+            if n_threads <= 1 {
+                for (j, slot) in out.iter_mut().enumerate() {
+                    let acc = sum_sq_prod(px.col(j), e);
+                    *slot = (acc * inv_w).sqrt().max(1e-12);
                 }
-                out[j] = (acc * inv_w).sqrt().max(1e-12);
+            } else {
+                let chunk = p.div_ceil(n_threads);
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    let mut offset = 0usize;
+                    for slice in out.chunks_mut(chunk) {
+                        let start = offset;
+                        offset += slice.len();
+                        handles.push(scope.spawn(move || {
+                            for (local, slot) in slice.iter_mut().enumerate() {
+                                let acc = sum_sq_prod(px.col(start + local), e);
+                                *slot = (acc * inv_w).sqrt().max(1e-12);
+                            }
+                        }));
+                    }
+                    for h in handles {
+                        let _ = h.join();
+                    }
+                });
             }
         }
         RlassoScoreMode::Cluster => {
             if let Some((cl_ids, g_cnt)) = clusters {
                 let mut grp_sums = vec![0.0; *g_cnt];
-                for j in 0..p {
+                for (j, slot) in out.iter_mut().enumerate() {
                     grp_sums.fill(0.0);
-                    let xj = &x_std[j];
+                    let xj = px.col(j);
                     for i in 0..n {
                         grp_sums[cl_ids[i]] += xj[i] * e[i];
                     }
                     let acc: f64 = grp_sums.iter().map(|&s| s * s).sum();
-                    out[j] = (acc * inv_w).sqrt().max(1e-12);
+                    *slot = (acc * inv_w).sqrt().max(1e-12);
                 }
             }
         }
@@ -444,7 +521,7 @@ fn compute_loadings(
 
 #[allow(clippy::too_many_arguments)]
 fn multiplier_bootstrap_quantile(
-    x_std: &[Vec<f64>],
+    px: &PreparedX,
     e: &[f64],
     loadings: &[f64],
     w_sum: f64,
@@ -455,17 +532,16 @@ fn multiplier_bootstrap_quantile(
 ) -> Result<f64> {
     let b_reps = reps.max(100);
     let n = e.len();
-    let p = x_std.len();
+    let p = px.p;
     let inv_sqrt_w = 1.0 / w_sum.sqrt();
     let mut rng = SplitMix64::new(seed);
     let mut maxima = Vec::with_capacity(b_reps);
 
     if let Some((cl_ids, g_cnt)) = clusters {
-        // Precompute cluster score matrix G x p: C_{g,j} = sum_{i in g} x_{ij} e_i / loading_j
         let mut c_scores = vec![0.0; (*g_cnt) * p];
         for j in 0..p {
             let inv_l = inv_sqrt_w / loadings[j].max(1e-12);
-            let xj = &x_std[j];
+            let xj = px.col(j);
             for i in 0..n {
                 c_scores[cl_ids[i] * p + j] += xj[i] * e[i] * inv_l;
             }
@@ -494,9 +570,8 @@ fn multiplier_bootstrap_quantile(
                 ge[i] = rng.next_standard_normal() * e[i];
             }
             let mut max_s = 0.0f64;
-            for j in 0..p {
-                let s = (crate::linalg::dot(&x_std[j], &ge) * inv_sqrt_w / loadings[j].max(1e-12))
-                    .abs();
+            for (j, &load_j) in loadings.iter().enumerate().take(p) {
+                let s = (dot(px.col(j), &ge) * inv_sqrt_w / load_j.max(1e-12)).abs();
                 if s > max_s {
                     max_s = s;
                 }

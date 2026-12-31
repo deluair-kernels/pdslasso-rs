@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod basis;
 pub mod csv;
 pub mod ddml;
 pub mod error;
@@ -28,7 +29,8 @@ pub mod linalg;
 pub mod pds;
 pub mod rlasso;
 
-pub use csv::CsvTable;
+pub use basis::{expand_basis, BasisConfig, BasisExpansion};
+pub use csv::{is_missing_token, CompleteCaseData, CsvTable};
 pub use ddml::{
     fit_ddml, DdmlConfig, DdmlModel, DdmlResult, InteractiveEstimand, LearnerKind,
     NuisanceDiagnostics, SplitEstimate, StackingMethod,
@@ -42,7 +44,8 @@ pub use lasso::{
     SelectionCriterion,
 };
 pub use linalg::{
-    absorb_hdfe, partial_out_controls, ridge_closed_form, solve_nnls, CscMatrix, VceType,
+    absorb_hdfe, partial_out_controls, ridge_closed_form, solve_nnls, symmetric_eigen, CscMatrix,
+    VceType,
 };
 pub use pds::{
     fit_ds_glm, fit_pds_ols, DsGlmConfig, DsGlmFamily, DsGlmResult, PdsConfig, PdsMethod, PdsResult,

@@ -2,7 +2,16 @@
 Cargo.lock
 benchmarks/data/*.json
 benchmarks/data/*.csv
+benchmarks/bench_c
 *.log
+*.dta
+*.DONE
+.status
+.prompt.txt
+.runner.sh
+.run.log
+.events.jsonl
+.last.md
 __pycache__/
 *.pyc
 .venv/

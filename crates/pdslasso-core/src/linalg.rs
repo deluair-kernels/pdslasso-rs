@@ -18,8 +18,35 @@ pub enum VceType {
     Hc2,
     /// Heteroskedasticity-consistent HC3 (`1 / (1 - h_ii)^2` jackknife leverage adjustment).
     Hc3,
-    /// One-way cluster-robust sandwich covariance (with Stata small-sample adjustment).
+    /// One-way cluster-robust CRV1 sandwich covariance (with Stata small-sample adjustment).
     Cluster,
+    /// Bell-McCaffrey (2002) / Pustejovsky-Tipton (2018) CRV2 bias-reduced linearization
+    /// cluster covariance `(I - H_gg)^{-1/2}` computed in `O(G k^3)` via compact eigendecomposition.
+    Crv2,
+    /// MacKinnon-Nielsen-Webb (2023) CRV3 cluster-jackknife covariance
+    /// `((G - 1) / G) sum_g (beta_{(-g)} - beta)(beta_{(-g)} - beta)^T` in `O(G k^3)`.
+    Crv3,
+    /// Newey-West (1987) Bartlett-kernel HAC covariance (`lags = None` uses automatic
+    /// `floor(4 * (n / 100)^(2/9))`, with `n / (n - k)` small-sample adjustment).
+    Hac {
+        /// Optional explicit maximum lag truncation `L` (`None` = automatic Newey-West plug-in).
+        lags: Option<usize>,
+    },
+    /// Rademacher wild (or wild-cluster when cluster IDs supplied) bootstrap variance estimator.
+    WildBootstrap {
+        /// Number of Rademacher multiplier replications (e.g., `499`).
+        reps: usize,
+        /// Deterministic PRNG seed.
+        seed: u64,
+    },
+}
+
+impl VceType {
+    /// Returns `true` if this VCE requires cluster IDs (`Cluster`, `Crv2`, or `Crv3`).
+    #[inline]
+    pub const fn requires_clusters(self) -> bool {
+        matches!(self, Self::Cluster | Self::Crv2 | Self::Crv3)
+    }
 }
 
 /// Column-oriented Compressed Sparse Column (CSC) matrix.
@@ -254,27 +281,147 @@ pub fn remap_ids(ids: &[usize]) -> (Vec<usize>, usize) {
     (out, map.len())
 }
 
-/// Dot product of two equal-length slices.
+/// Dot product of two equal-length slices (8-wide unrolled for SIMD FMA auto-vectorization).
 #[inline]
 pub fn dot(a: &[f64], b: &[f64]) -> f64 {
     let len = a.len().min(b.len());
+    let a = &a[..len];
+    let b = &b[..len];
     let mut s0 = 0.0;
     let mut s1 = 0.0;
     let mut s2 = 0.0;
     let mut s3 = 0.0;
-    let chunks = len / 4;
-    for i in 0..chunks {
-        let k = i * 4;
-        s0 += a[k] * b[k];
-        s1 += a[k + 1] * b[k + 1];
-        s2 += a[k + 2] * b[k + 2];
-        s3 += a[k + 3] * b[k + 3];
+    let mut s4 = 0.0;
+    let mut s5 = 0.0;
+    let mut s6 = 0.0;
+    let mut s7 = 0.0;
+    let mut i = 0usize;
+    let limit = len & !7;
+    while i < limit {
+        s0 += a[i] * b[i];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
+        s4 += a[i + 4] * b[i + 4];
+        s5 += a[i + 5] * b[i + 5];
+        s6 += a[i + 6] * b[i + 6];
+        s7 += a[i + 7] * b[i + 7];
+        i += 8;
     }
     let mut tail = 0.0;
-    for i in (chunks * 4)..len {
+    while i < len {
         tail += a[i] * b[i];
+        i += 1;
     }
-    (s0 + s1) + (s2 + s3) + tail
+    ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)) + tail
+}
+
+/// Fused in-place vector update `y[i] += alpha * x[i]` (8-wide unrolled for SIMD FMA).
+#[inline]
+pub fn axpy(alpha: f64, x: &[f64], y: &mut [f64]) {
+    let len = x.len().min(y.len());
+    let x = &x[..len];
+    let y = &mut y[..len];
+    let mut i = 0usize;
+    let limit = len & !7;
+    while i < limit {
+        y[i] += alpha * x[i];
+        y[i + 1] += alpha * x[i + 1];
+        y[i + 2] += alpha * x[i + 2];
+        y[i + 3] += alpha * x[i + 3];
+        y[i + 4] += alpha * x[i + 4];
+        y[i + 5] += alpha * x[i + 5];
+        y[i + 6] += alpha * x[i + 6];
+        y[i + 7] += alpha * x[i + 7];
+        i += 8;
+    }
+    while i < len {
+        y[i] += alpha * x[i];
+        i += 1;
+    }
+}
+
+/// Symmetric Jacobi eigendecomposition of a `k x k` real symmetric matrix `a = V diag(vals) V^T`.
+///
+/// Returns `(eigenvalues, eigenvectors_row_major)` where column `j` of `V` (`v[i * k + j]`)
+/// is the unit eigenvector for `eigenvalues[j]`.
+pub fn symmetric_eigen(a: &[f64], k: usize) -> Result<(Vec<f64>, Vec<f64>)> {
+    if a.len() != k * k {
+        return Err(PdslassoError::DimensionMismatch {
+            expected: k * k,
+            got: a.len(),
+            context: "symmetric_eigen".to_string(),
+        });
+    }
+    if k == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut mat = a.to_vec();
+    for i in 0..k {
+        for j in 0..i {
+            let avg = 0.5 * (mat[i * k + j] + mat[j * k + i]);
+            mat[i * k + j] = avg;
+            mat[j * k + i] = avg;
+        }
+    }
+    let mut v = vec![0.0; k * k];
+    for i in 0..k {
+        v[i * k + i] = 1.0;
+    }
+    let max_sweeps = (50 * k * k).max(100);
+    for _ in 0..max_sweeps {
+        let mut p_idx = 0usize;
+        let mut q_idx = 0usize;
+        let mut max_off = 0.0f64;
+        for i in 0..k {
+            for j in (i + 1)..k {
+                let val = mat[i * k + j].abs();
+                if val > max_off {
+                    max_off = val;
+                    p_idx = i;
+                    q_idx = j;
+                }
+            }
+        }
+        if max_off <= 1e-14 {
+            break;
+        }
+        let app = mat[p_idx * k + p_idx];
+        let aqq = mat[q_idx * k + q_idx];
+        let apq = mat[p_idx * k + q_idx];
+        let tau = (aqq - app) / (2.0 * apq);
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+
+        mat[p_idx * k + p_idx] = app - t * apq;
+        mat[q_idx * k + q_idx] = aqq + t * apq;
+        mat[p_idx * k + q_idx] = 0.0;
+        mat[q_idx * k + p_idx] = 0.0;
+
+        for r in 0..k {
+            if r != p_idx && r != q_idx {
+                let arp = mat[r * k + p_idx];
+                let arq = mat[r * k + q_idx];
+                let nrp = c * arp - s * arq;
+                let nrq = s * arp + c * arq;
+                mat[r * k + p_idx] = nrp;
+                mat[p_idx * k + r] = nrp;
+                mat[r * k + q_idx] = nrq;
+                mat[q_idx * k + r] = nrq;
+            }
+            let vrp = v[r * k + p_idx];
+            let vrq = v[r * k + q_idx];
+            v[r * k + p_idx] = c * vrp - s * vrq;
+            v[r * k + q_idx] = s * vrp + c * vrq;
+        }
+    }
+    let vals: Vec<f64> = (0..k).map(|i| mat[i * k + i]).collect();
+    Ok((vals, v))
 }
 
 /// Weighted dot product `sum_i w[i] * a[i] * b[i]`.
@@ -523,7 +670,301 @@ pub fn cholesky_solve(a: &[f64], b: &[f64], k: usize) -> Result<Vec<f64>> {
     Ok(x)
 }
 
-/// Computes weighted/unweighted OLS via modified Gram-Schmidt QR with collinearity pruning.
+/// Fast well-conditioned OLS via diagonally preconditioned Cholesky + 1-step iterative refinement.
+/// Returns `None` if rank-deficient or ill-conditioned (falling back to column-pivoted MGS QR).
+fn try_cholesky_ols_fast(
+    x_cols: &[Vec<f64>],
+    y: &[f64],
+    weights: Option<&[f64]>,
+    sqrt_w: &[f64],
+    yw: &[f64],
+    intercept: bool,
+) -> Option<OlsFit> {
+    let n = y.len();
+    let p = x_cols.len();
+    let offset = usize::from(intercept);
+    let k = offset + p;
+
+    // Build weighted views (zero column copy for unweighted case except intercept)
+    let weighted_storage: Vec<Vec<f64>> = if weights.is_some() {
+        let mut ws = Vec::with_capacity(k);
+        if intercept {
+            ws.push(sqrt_w.to_vec());
+        }
+        for col in x_cols {
+            ws.push(
+                col.iter()
+                    .zip(sqrt_w.iter())
+                    .map(|(&xij, &sw)| xij * sw)
+                    .collect(),
+            );
+        }
+        ws
+    } else {
+        Vec::new()
+    };
+
+    let ones_opt: Option<Vec<f64>> = if weights.is_none() && intercept {
+        Some(vec![1.0; n])
+    } else {
+        None
+    };
+
+    let col_slice = |idx: usize| -> &[f64] {
+        if weights.is_some() {
+            &weighted_storage[idx]
+        } else if intercept {
+            if idx == 0 {
+                ones_opt.as_deref().unwrap_or(&[])
+            } else {
+                &x_cols[idx - 1]
+            }
+        } else {
+            &x_cols[idx]
+        }
+    };
+
+    // Compute Gram G = X^T W X and rhs = X^T W y (parallelized when n * k >= 200_000)
+    let mut gram = vec![0.0; k * k];
+    let mut rhs = vec![0.0; k];
+    let n_threads = if n * k * k >= 10_000_000 {
+        std::thread::available_parallelism()
+            .map(|t| t.get())
+            .unwrap_or(1)
+            .min(k)
+    } else {
+        1
+    };
+
+    if n_threads <= 1 {
+        for a in 0..k {
+            let ca = col_slice(a);
+            rhs[a] = dot(ca, yw);
+            for b in 0..=a {
+                let d = dot(ca, col_slice(b));
+                gram[a * k + b] = d;
+                gram[b * k + a] = d;
+            }
+        }
+    } else {
+        // Compute rows of lower triangle + rhs in parallel
+        let col_refs: Vec<&[f64]> = (0..k).map(&col_slice).collect();
+        let mut rows: Vec<(f64, Vec<f64>)> = (0..k).map(|a| (0.0, vec![0.0; a + 1])).collect();
+        std::thread::scope(|scope| {
+            let chunk = k.div_ceil(n_threads);
+            let mut handles = Vec::new();
+            let mut offset_r = 0usize;
+            for slice in rows.chunks_mut(chunk) {
+                let start_a = offset_r;
+                offset_r += slice.len();
+                let cref = &col_refs;
+                handles.push(scope.spawn(move || {
+                    for (local, (r_slot, row_vec)) in slice.iter_mut().enumerate() {
+                        let a = start_a + local;
+                        let ca = cref[a];
+                        *r_slot = dot(ca, yw);
+                        for (b, slot) in row_vec.iter_mut().enumerate() {
+                            *slot = dot(ca, cref[b]);
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+        for (a, (ra, row_vec)) in rows.into_iter().enumerate() {
+            rhs[a] = ra;
+            for (b, v) in row_vec.into_iter().enumerate() {
+                gram[a * k + b] = v;
+                gram[b * k + a] = v;
+            }
+        }
+    }
+
+    // Diagonal preconditioning D^{-1/2} G D^{-1/2} for scale-invariant conditioning check
+    let mut d_inv = vec![0.0; k];
+    for a in 0..k {
+        let diag = gram[a * k + a];
+        if !diag.is_finite() || diag <= 1e-13 {
+            return None;
+        }
+        d_inv[a] = 1.0 / diag.sqrt();
+    }
+
+    let mut l_mat = vec![0.0; k * k];
+    let mut min_l = f64::INFINITY;
+    for i in 0..k {
+        for j in 0..=i {
+            let mut sum = gram[i * k + j] * d_inv[i] * d_inv[j];
+            for m in 0..j {
+                sum -= l_mat[i * k + m] * l_mat[j * k + m];
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 1e-10 {
+                    return None;
+                }
+                let s = sum.sqrt();
+                if s < min_l {
+                    min_l = s;
+                }
+                l_mat[i * k + j] = s;
+            } else {
+                l_mat[i * k + j] = sum / l_mat[j * k + j];
+            }
+        }
+    }
+    // Condition guard: if scaled Cholesky diagonal drops below 1e-5, fall back to pivoted QR
+    if min_l < 1e-5 {
+        return None;
+    }
+
+    // Helper: solve G x = b using scaled Cholesky L L^T
+    let solve_with_l = |b_vec: &[f64]| -> Vec<f64> {
+        let mut z = vec![0.0; k];
+        for i in 0..k {
+            let mut s = b_vec[i] * d_inv[i];
+            for j in 0..i {
+                s -= l_mat[i * k + j] * z[j];
+            }
+            z[i] = s / l_mat[i * k + i];
+        }
+        let mut x = vec![0.0; k];
+        for i in (0..k).rev() {
+            let mut s = z[i];
+            for j in (i + 1)..k {
+                s -= l_mat[j * k + i] * x[j];
+            }
+            x[i] = s / l_mat[i * k + i];
+        }
+        for i in 0..k {
+            x[i] *= d_inv[i];
+        }
+        x
+    };
+
+    let mut theta = solve_with_l(&rhs);
+
+    // Compute fitted values & residuals + 1 step of iterative refinement for full QR-level precision
+    let mut rw = yw.to_vec();
+    for (a, &th_a) in theta.iter().enumerate().take(k) {
+        if th_a != 0.0 {
+            axpy(-th_a, col_slice(a), &mut rw);
+        }
+    }
+    let mut grad_r = vec![0.0; k];
+    for (a, slot) in grad_r.iter_mut().enumerate().take(k) {
+        *slot = dot(col_slice(a), &rw);
+    }
+    let delta = solve_with_l(&grad_r);
+    for a in 0..k {
+        if !delta[a].is_finite() {
+            return None;
+        }
+        theta[a] += delta[a];
+    }
+
+    let intercept_val = if intercept { theta[0] } else { 0.0 };
+    let coef: Vec<f64> = theta[offset..].to_vec();
+    let kept_cols: Vec<usize> = (0..p).collect();
+
+    let mut fitted = vec![intercept_val; n];
+    for j in 0..p {
+        let b = coef[j];
+        if b != 0.0 {
+            axpy(b, &x_cols[j], &mut fitted);
+        }
+    }
+    let mut residuals = vec![0.0; n];
+    let mut rss = 0.0;
+    let mut y_mean = 0.0;
+    let mut w_sum = 0.0;
+    if let Some(w) = weights {
+        for i in 0..n {
+            let r = y[i] - fitted[i];
+            residuals[i] = r;
+            rss += w[i] * r * r;
+            y_mean += w[i] * y[i];
+            w_sum += w[i];
+        }
+    } else {
+        for i in 0..n {
+            let r = y[i] - fitted[i];
+            residuals[i] = r;
+            rss += r * r;
+            y_mean += y[i];
+        }
+        w_sum = n as f64;
+    }
+    let tss = if w_sum > 0.0 {
+        let ym = y_mean / w_sum;
+        if let Some(w) = weights {
+            y.iter()
+                .zip(w.iter())
+                .map(|(&yi, &wi)| {
+                    let d = if intercept { yi - ym } else { yi };
+                    wi * d * d
+                })
+                .sum::<f64>()
+        } else {
+            y.iter()
+                .map(|&yi| {
+                    let d = if intercept { yi - ym } else { yi };
+                    d * d
+                })
+                .sum::<f64>()
+        }
+    } else {
+        0.0
+    };
+    let r2 = if tss > 1e-15 {
+        (1.0 - rss / tss).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // Compute (X^T W X)^{-1} = D^{-1/2} L^{-T} L^{-1} D^{-1/2}
+    let mut l_inv = vec![0.0; k * k];
+    for j in 0..k {
+        l_inv[j * k + j] = 1.0 / l_mat[j * k + j];
+        for i in (j + 1)..k {
+            let mut sum = 0.0;
+            for m in j..i {
+                sum -= l_mat[i * k + m] * l_inv[m * k + j];
+            }
+            l_inv[i * k + j] = sum / l_mat[i * k + i];
+        }
+    }
+    let mut xtx_inv = vec![0.0; k * k];
+    for i in 0..k {
+        for j in 0..=i {
+            let mut sum = 0.0;
+            for m in i.max(j)..k {
+                sum += l_inv[m * k + i] * l_inv[m * k + j];
+            }
+            let v = sum * d_inv[i] * d_inv[j];
+            xtx_inv[i * k + j] = v;
+            xtx_inv[j * k + i] = v;
+        }
+    }
+
+    Some(OlsFit {
+        coef,
+        intercept: intercept_val,
+        residuals,
+        fitted,
+        rank: k,
+        df_resid: n.saturating_sub(k),
+        rss,
+        r2,
+        kept_cols,
+        xtx_inv,
+        leverage: Vec::new(),
+    })
+}
+
+/// Computes weighted/unweighted OLS via column-pivoted modified Gram-Schmidt QR (with fast
+/// diagonally-preconditioned Cholesky + iterative refinement for large well-conditioned designs).
 ///
 /// When `compute_leverage` is true, returns hat-matrix diagonals `h_ii` in `OlsFit::leverage`.
 pub fn ols_fit(
@@ -563,6 +1004,16 @@ pub fn ols_fit(
         .map(|(&yi, &sw)| yi * sw)
         .collect();
 
+    // Fast-path Cholesky-QR with 1-step iterative refinement for large well-conditioned designs
+    // (`n >= 2048`, `k <= 160`, `!compute_leverage`); automatically falls back to exact
+    // column-pivoted MGS QR whenever the design is rank-deficient or ill-conditioned.
+    let max_k = p + usize::from(intercept);
+    if !compute_leverage && n >= 2048 && max_k > 0 && max_k <= 160 {
+        if let Some(fast_fit) = try_cholesky_ols_fast(x_cols, y, weights, &sqrt_w, &yw, intercept) {
+            return Ok(fast_fit);
+        }
+    }
+
     let mut candidate_cols: Vec<(Option<usize>, Vec<f64>)> = Vec::with_capacity(p + 1);
     if intercept {
         candidate_cols.push((None, sqrt_w.clone()));
@@ -576,36 +1027,60 @@ pub fn ols_fit(
         candidate_cols.push((Some(j), wcol));
     }
 
-    // Modified Gram-Schmidt with rank detection and upper-triangular R construction
+    // Column-pivoted Modified Gram-Schmidt QR (Businger-Golub norm pivoting with
+    // unpivoted intercept at position 0 if requested) for rank-deficient numerical stability.
     let max_k = candidate_cols.len();
     let mut q_cols: Vec<Vec<f64>> = Vec::with_capacity(max_k);
     let mut kept_orig: Vec<Option<usize>> = Vec::with_capacity(max_k);
     let mut r_cols: Vec<Vec<f64>> = Vec::with_capacity(max_k);
 
-    for (orig_idx, raw_col) in candidate_cols {
+    let mut work_cols: Vec<Vec<f64>> = candidate_cols.iter().map(|(_, c)| c.clone()).collect();
+    let orig_norms: Vec<f64> = work_cols.iter().map(|c| norm2(c)).collect();
+    let mut rem_norms_sq: Vec<f64> = orig_norms.iter().map(|&nm| nm * nm).collect();
+    let mut used = vec![false; max_k];
+
+    let max_orig_norm = orig_norms.iter().copied().fold(0.0f64, f64::max);
+
+    for step in 0..max_k {
         if q_cols.len() >= n {
             break;
         }
-        let orig_norm = norm2(&raw_col);
+        // Keep intercept first if present; pivot remaining columns by largest residual norm
+        let piv_opt = if step == 0 && intercept && !used[0] && orig_norms[0] > 1e-13 {
+            Some(0usize)
+        } else {
+            let mut best_idx = None;
+            let mut best_sq = 0.0f64;
+            for idx in 0..max_k {
+                if !used[idx] && rem_norms_sq[idx] > best_sq {
+                    best_sq = rem_norms_sq[idx];
+                    best_idx = Some(idx);
+                }
+            }
+            best_idx
+        };
+        let Some(piv) = piv_opt else {
+            break;
+        };
+        used[piv] = true;
+
+        let orig_norm = orig_norms[piv];
         if orig_norm <= 1e-13 {
             continue;
         }
-        let mut v = raw_col;
+        let mut v = candidate_cols[piv].1.clone();
         let k_cur = q_cols.len();
         let mut r_col = vec![0.0; k_cur + 1];
-        // Two passes of MGS for numerical orthogonality
+        // Two passes of MGS against existing Q basis for machine-precision orthogonality
         for _ in 0..2 {
             for (q_idx, q) in q_cols.iter().enumerate() {
                 let proj = dot(q, &v);
                 r_col[q_idx] += proj;
-                for i in 0..n {
-                    v[i] -= proj * q[i];
-                }
+                axpy(-proj, q, &mut v);
             }
         }
         let rem_norm = norm2(&v);
-        if rem_norm <= 1e-10 * orig_norm {
-            // Collinear with previously kept columns
+        if rem_norm <= 1e-10 * orig_norm || rem_norm <= 1e-12 * max_orig_norm {
             continue;
         }
         let inv_norm = 1.0 / rem_norm;
@@ -613,8 +1088,18 @@ pub fn ols_fit(
             *vi *= inv_norm;
         }
         r_col[k_cur] = rem_norm;
+
+        // Orthogonalize remaining candidate work columns against new q to keep pivot norms exact
+        for idx in 0..max_k {
+            if !used[idx] && orig_norms[idx] > 1e-13 {
+                let proj = dot(&v, &work_cols[idx]);
+                axpy(-proj, &v, &mut work_cols[idx]);
+                rem_norms_sq[idx] = norm2_sq(&work_cols[idx]);
+            }
+        }
+
         q_cols.push(v);
-        kept_orig.push(orig_idx);
+        kept_orig.push(candidate_cols[piv].0);
         r_cols.push(r_col);
     }
 
@@ -792,30 +1277,33 @@ pub fn ols_vcov(
             } else {
                 1.0
             };
-            for (i, &ei) in fit.residuals.iter().enumerate() {
-                let factor = match vce {
-                    VceType::Hc0 => ei * ei,
-                    VceType::Hc1 => hc1_scale * ei * ei,
-                    VceType::Hc2 => {
-                        let denom = (1.0 - fit.leverage[i]).max(1e-10);
-                        (ei * ei) / denom
-                    }
-                    VceType::Hc3 => {
-                        let denom = (1.0 - fit.leverage[i]).max(1e-10);
-                        (ei * ei) / (denom * denom)
-                    }
-                    _ => ei * ei,
-                };
-                for a in 0..k {
-                    let xa = factor * eff_cols[a][i];
-                    for b in 0..=a {
-                        meat[a * k + b] += xa * eff_cols[b][i];
-                    }
-                }
-            }
+            // Cache-friendly column-major weighted Gram: scale each column by sqrt(factor_i)
+            let sqrt_f: Vec<f64> = fit
+                .residuals
+                .iter()
+                .enumerate()
+                .map(|(i, &ei)| match vce {
+                    VceType::Hc0 => ei.abs(),
+                    VceType::Hc1 => hc1_scale.sqrt() * ei.abs(),
+                    VceType::Hc2 => ei.abs() / (1.0 - fit.leverage[i]).max(1e-10).sqrt(),
+                    VceType::Hc3 => ei.abs() / (1.0 - fit.leverage[i]).max(1e-10),
+                    _ => ei.abs(),
+                })
+                .collect();
+            let w_cols: Vec<Vec<f64>> = eff_cols
+                .iter()
+                .map(|col| {
+                    col.iter()
+                        .zip(sqrt_f.iter())
+                        .map(|(&xij, &sf)| xij * sf)
+                        .collect()
+                })
+                .collect();
             for a in 0..k {
-                for b in 0..a {
-                    meat[b * k + a] = meat[a * k + b];
+                for b in 0..=a {
+                    let v = dot(&w_cols[a], &w_cols[b]);
+                    meat[a * k + b] = v;
+                    meat[b * k + a] = v;
                 }
             }
         }
@@ -850,6 +1338,251 @@ pub fn ols_vcov(
             for a in 0..k {
                 for b in 0..a {
                     meat[b * k + a] = meat[a * k + b];
+                }
+            }
+        }
+        VceType::Crv2 | VceType::Crv3 => {
+            let cl = clusters.ok_or_else(|| {
+                PdslassoError::InvalidInput("CRV2/CRV3 VCE requires cluster IDs".to_string())
+            })?;
+            let (mapped, g_count) = remap_ids(cl);
+            if g_count < 2 {
+                return Err(PdslassoError::InvalidInput(
+                    "CRV2/CRV3 VCE requires at least 2 clusters".to_string(),
+                ));
+            }
+            // Build X^T X and symmetric square roots B^{1/2} = (X^T X)^{-1/2}, B^{-1/2} = (X^T X)^{1/2}
+            let (b_vals, b_vecs) = symmetric_eigen(&fit.xtx_inv, k)?;
+            let mut b_sqrt = vec![0.0; k * k];
+            let mut b_inv_sqrt = vec![0.0; k * k];
+            for i in 0..k {
+                for j in 0..=i {
+                    let mut s_pos = 0.0;
+                    let mut s_inv = 0.0;
+                    for m in 0..k {
+                        let ev = b_vals[m].max(1e-15);
+                        let vi = b_vecs[i * k + m];
+                        let vj = b_vecs[j * k + m];
+                        s_pos += vi * ev.sqrt() * vj;
+                        s_inv += vi * (1.0 / ev.sqrt()) * vj;
+                    }
+                    b_sqrt[i * k + j] = s_pos;
+                    b_sqrt[j * k + i] = s_pos;
+                    b_inv_sqrt[i * k + j] = s_inv;
+                    b_inv_sqrt[j * k + i] = s_inv;
+                }
+            }
+
+            // Accumulate per-cluster Gram matrices G_g = X_g^T X_g and scores s_g = X_g^T e_g
+            let mut g_grams = vec![0.0; g_count * k * k];
+            let mut g_scores = vec![0.0; g_count * k];
+            for i in 0..n {
+                let g = mapped[i];
+                let ei = fit.residuals[i];
+                let gram_off = g * k * k;
+                let sc_off = g * k;
+                for a in 0..k {
+                    let xa = eff_cols[a][i];
+                    g_scores[sc_off + a] += xa * ei;
+                    for b in 0..=a {
+                        g_grams[gram_off + a * k + b] += xa * eff_cols[b][i];
+                    }
+                }
+            }
+            for g in 0..g_count {
+                let gram_off = g * k * k;
+                for a in 0..k {
+                    for b in 0..a {
+                        g_grams[gram_off + b * k + a] = g_grams[gram_off + a * k + b];
+                    }
+                }
+            }
+
+            // For each cluster g:
+            // A_g = B^{1/2} G_g B^{1/2} = Q_g diag(lam) Q_g^T (eigenvalues of H_gg)
+            // CRV2: s_tilde_g = B^{-1/2} Q_g (I - lam)^{-1/2} Q_g^T B^{1/2} s_g
+            // CRV3 (MNW 2023): s_tilde_g = B^{-1/2} Q_g (I - lam)^{-1} Q_g^T B^{1/2} s_g, scaled by (G-1)/G
+            let outer_scale = if vce == VceType::Crv3 {
+                ((g_count - 1) as f64) / (g_count as f64)
+            } else {
+                1.0
+            };
+            let mut tmp_m = vec![0.0; k * k];
+            let mut a_g = vec![0.0; k * k];
+            let mut u_vec = vec![0.0; k];
+            let mut q_u = vec![0.0; k];
+            let mut mid = vec![0.0; k];
+            let mut s_adj = vec![0.0; k];
+
+            for g in 0..g_count {
+                let gram = &g_grams[g * k * k..(g + 1) * k * k];
+                let sc = &g_scores[g * k..(g + 1) * k];
+
+                // tmp_m = B^{1/2} * G_g
+                for i in 0..k {
+                    for j in 0..k {
+                        let mut s = 0.0;
+                        for m in 0..k {
+                            s += b_sqrt[i * k + m] * gram[m * k + j];
+                        }
+                        tmp_m[i * k + j] = s;
+                    }
+                }
+                // a_g = tmp_m * B^{1/2}
+                for i in 0..k {
+                    for j in 0..=i {
+                        let mut s = 0.0;
+                        for m in 0..k {
+                            s += tmp_m[i * k + m] * b_sqrt[m * k + j];
+                        }
+                        a_g[i * k + j] = s;
+                        a_g[j * k + i] = s;
+                    }
+                }
+
+                let (lams, q_g) = symmetric_eigen(&a_g, k)?;
+
+                // u_vec = B^{1/2} s_g
+                for i in 0..k {
+                    let mut s = 0.0;
+                    for j in 0..k {
+                        s += b_sqrt[i * k + j] * sc[j];
+                    }
+                    u_vec[i] = s;
+                }
+                // q_u = Q_g^T u_vec, scaled by (1 - lam_m)^{-1/2} (CRV2) or (1 - lam_m)^{-1} (CRV3)
+                for m in 0..k {
+                    let mut s = 0.0;
+                    for i in 0..k {
+                        s += q_g[i * k + m] * u_vec[i];
+                    }
+                    let one_minus = 1.0 - lams[m];
+                    let mult = if one_minus > 1e-10 {
+                        if vce == VceType::Crv2 {
+                            1.0 / one_minus.sqrt()
+                        } else {
+                            1.0 / one_minus
+                        }
+                    } else {
+                        0.0
+                    };
+                    q_u[m] = s * mult;
+                }
+                // mid = Q_g q_u
+                for i in 0..k {
+                    let mut s = 0.0;
+                    for m in 0..k {
+                        s += q_g[i * k + m] * q_u[m];
+                    }
+                    mid[i] = s;
+                }
+                // s_adj = B^{-1/2} mid
+                for i in 0..k {
+                    let mut s = 0.0;
+                    for j in 0..k {
+                        s += b_inv_sqrt[i * k + j] * mid[j];
+                    }
+                    s_adj[i] = s;
+                }
+                for a in 0..k {
+                    let sa = outer_scale * s_adj[a];
+                    for b in 0..=a {
+                        meat[a * k + b] += sa * s_adj[b];
+                    }
+                }
+            }
+            for a in 0..k {
+                for b in 0..a {
+                    meat[b * k + a] = meat[a * k + b];
+                }
+            }
+        }
+        VceType::Hac { lags } => {
+            let max_lag = lags
+                .unwrap_or_else(|| (4.0 * ((n as f64) / 100.0).powf(2.0 / 9.0)).floor() as usize)
+                .min(n.saturating_sub(1));
+            let scale = (n as f64) / (fit.df_resid as f64);
+            // Precompute score vectors s_i[a] = eff_cols[a][i] * e_i
+            let mut s_mat = vec![0.0; n * k];
+            for i in 0..n {
+                let ei = fit.residuals[i];
+                for a in 0..k {
+                    s_mat[i * k + a] = eff_cols[a][i] * ei;
+                }
+            }
+            // Lag 0
+            for i in 0..n {
+                let row = &s_mat[i * k..(i + 1) * k];
+                for a in 0..k {
+                    let sa = row[a];
+                    for b in 0..=a {
+                        meat[a * k + b] += sa * row[b];
+                    }
+                }
+            }
+            // Bartlett kernel lags 1..=max_lag
+            for l in 1..=max_lag {
+                let w_l = 1.0 - (l as f64) / ((max_lag + 1) as f64);
+                for i in l..n {
+                    let ri = &s_mat[i * k..(i + 1) * k];
+                    let rj = &s_mat[(i - l) * k..(i - l + 1) * k];
+                    for a in 0..k {
+                        for b in 0..=a {
+                            meat[a * k + b] += w_l * (ri[a] * rj[b] + rj[a] * ri[b]);
+                        }
+                    }
+                }
+            }
+            for a in 0..k {
+                for b in 0..=a {
+                    let v = scale * meat[a * k + b];
+                    meat[a * k + b] = v;
+                    meat[b * k + a] = v;
+                }
+            }
+        }
+        VceType::WildBootstrap { reps, seed } => {
+            let b_reps = reps.max(99);
+            let mut rng = SplitMix64::new(seed);
+            let mapped_cl = clusters.map(remap_ids);
+            let mut scores_b = vec![0.0; k];
+            let mut mult_g = mapped_cl
+                .as_ref()
+                .map(|(_, g_cnt)| vec![0.0; *g_cnt])
+                .unwrap_or_default();
+            for _ in 0..b_reps {
+                scores_b.fill(0.0);
+                if let Some((ref cl_ids, _)) = mapped_cl {
+                    for m in &mut mult_g {
+                        *m = if (rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 };
+                    }
+                    for i in 0..n {
+                        let w_e = mult_g[cl_ids[i]] * fit.residuals[i];
+                        for a in 0..k {
+                            scores_b[a] += eff_cols[a][i] * w_e;
+                        }
+                    }
+                } else {
+                    for i in 0..n {
+                        let rad = if (rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 };
+                        let w_e = rad * fit.residuals[i];
+                        for a in 0..k {
+                            scores_b[a] += eff_cols[a][i] * w_e;
+                        }
+                    }
+                }
+                for a in 0..k {
+                    for b in 0..=a {
+                        meat[a * k + b] += scores_b[a] * scores_b[b];
+                    }
+                }
+            }
+            let inv_b = 1.0 / (b_reps as f64);
+            for a in 0..k {
+                for b in 0..=a {
+                    let v = meat[a * k + b] * inv_b;
+                    meat[a * k + b] = v;
+                    meat[b * k + a] = v;
                 }
             }
         }

@@ -263,7 +263,7 @@ pub fn fit_ddml(
             "x_cols must contain at least one control covariate".to_string(),
         ));
     }
-    if config.vce == VceType::Cluster {
+    if config.vce.requires_clusters() {
         let cl = clusters.ok_or_else(|| {
             PdslassoError::InvalidInput("Cluster VCE requires cluster IDs".to_string())
         })?;
@@ -507,11 +507,15 @@ fn run_single_split(
                 nuisances.push(diag_d);
             }
 
-            let ols = ols_fit(&d_res, &y_res, None, false, false)?;
+            let compute_lev = matches!(config.vce, VceType::Hc2 | VceType::Hc3);
+            let ols = ols_fit(&d_res, &y_res, None, false, compute_lev)?;
             let vcov = crate::linalg::ols_vcov(&ols, &d_res, false, config.vce, clusters)?;
-            let mut ses = Vec::with_capacity(k_d);
-            for k in 0..k_d {
-                ses.push(vcov[k * k_d + k].max(0.0).sqrt());
+            let mut ses = vec![0.0; k_d];
+            let rank = ols.rank;
+            for (pos, &orig_k) in ols.kept_cols.iter().enumerate() {
+                if orig_k < k_d {
+                    ses[orig_k] = vcov[pos * rank + pos].max(0.0).sqrt();
+                }
             }
             Ok(SplitEstimate {
                 split_idx,
@@ -792,7 +796,7 @@ fn mean_score_se(
     clusters: Option<&[usize]>,
 ) -> Result<f64> {
     let n = scores.len();
-    if vce == VceType::Cluster {
+    if vce.requires_clusters() {
         let cl = clusters.ok_or_else(|| {
             PdslassoError::InvalidInput("Cluster VCE requires cluster IDs".to_string())
         })?;
@@ -864,7 +868,7 @@ fn pliv_2sls(
     }
     let df_resid = n.saturating_sub(k_d).max(1);
     let mut meat = vec![0.0; k_d * k_d];
-    if vce == VceType::Cluster {
+    if vce.requires_clusters() {
         let cl = clusters.ok_or_else(|| {
             PdslassoError::InvalidInput("Cluster VCE requires cluster IDs".to_string())
         })?;
@@ -1227,10 +1231,9 @@ fn tune_ridge_cv(x_cols: &[Vec<f64>], y: &[f64], n_folds: usize, seed: u64) -> R
         fold_of[idx] = pos % k_folds;
     }
 
-    let mut best_lam = grid[2];
-    let mut best_mse = f64::INFINITY;
-    for &lam in &grid {
-        let mut total_se = 0.0;
+    let mut se_by_lam = [0.0f64; 7];
+    if p <= n / 2 && p > 0 {
+        // Fast path: build X_tr^T X_tr ONCE per fold and reuse across all 7 lambdas!
         for f in 0..k_folds {
             let mut tr = Vec::with_capacity(n);
             let mut va = Vec::with_capacity(n / k_folds + 1);
@@ -1241,28 +1244,92 @@ fn tune_ridge_cv(x_cols: &[Vec<f64>], y: &[f64], n_folds: usize, seed: u64) -> R
                     tr.push(i);
                 }
             }
-            let y_tr: Vec<f64> = tr.iter().map(|&i| y[i]).collect();
-            let x_tr: Vec<Vec<f64>> = (0..p)
-                .map(|j| tr.iter().map(|&i| x_cols[j][i]).collect())
+            let n_tr = tr.len();
+            let inv_n = 1.0 / (n_tr as f64);
+            let y_mean: f64 = tr.iter().map(|&i| y[i]).sum::<f64>() * inv_n;
+            let yc: Vec<f64> = tr.iter().map(|&i| y[i] - y_mean).collect();
+            let mut x_means = vec![0.0; p];
+            let xc: Vec<Vec<f64>> = (0..p)
+                .map(|j| {
+                    let m = tr.iter().map(|&i| x_cols[j][i]).sum::<f64>() * inv_n;
+                    x_means[j] = m;
+                    tr.iter().map(|&i| x_cols[j][i] - m).collect()
+                })
                 .collect();
-            let (b0, coef) = ridge_closed_form(&x_tr, &y_tr, lam, true)?;
-            for &i in &va {
-                let mut pred = b0;
-                for j in 0..p {
-                    pred += coef[j] * x_cols[j][i];
+
+            let mut xtx = vec![0.0; p * p];
+            let mut xty = vec![0.0; p];
+            for j in 0..p {
+                xty[j] = dot(&xc[j], &yc);
+                xtx[j * p + j] = dot(&xc[j], &xc[j]);
+                for k in 0..j {
+                    let d = dot(&xc[j], &xc[k]);
+                    xtx[j * p + k] = d;
+                    xtx[k * p + j] = d;
                 }
-                let e = y[i] - pred;
-                total_se += e * e;
+            }
+
+            let mut xtx_reg = xtx.clone();
+            for (l_idx, &lam) in grid.iter().enumerate() {
+                xtx_reg.copy_from_slice(&xtx);
+                let pen = (n_tr as f64) * lam;
+                for j in 0..p {
+                    xtx_reg[j * p + j] += pen;
+                }
+                let coef = crate::linalg::cholesky_solve(&xtx_reg, &xty, p)?;
+                let mut b0 = y_mean;
+                for j in 0..p {
+                    b0 -= x_means[j] * coef[j];
+                }
+                for &i in &va {
+                    let mut pred = b0;
+                    for j in 0..p {
+                        pred += coef[j] * x_cols[j][i];
+                    }
+                    let e = y[i] - pred;
+                    se_by_lam[l_idx] += e * e;
+                }
             }
         }
-        let mse = total_se / (n as f64);
-        if mse < best_mse {
-            best_mse = mse;
-            best_lam = lam;
+    } else {
+        for (l_idx, &lam) in grid.iter().enumerate() {
+            for f in 0..k_folds {
+                let mut tr = Vec::with_capacity(n);
+                let mut va = Vec::with_capacity(n / k_folds + 1);
+                for (i, &f_i) in fold_of.iter().enumerate() {
+                    if f_i == f {
+                        va.push(i);
+                    } else {
+                        tr.push(i);
+                    }
+                }
+                let y_tr: Vec<f64> = tr.iter().map(|&i| y[i]).collect();
+                let x_tr: Vec<Vec<f64>> = (0..p)
+                    .map(|j| tr.iter().map(|&i| x_cols[j][i]).collect())
+                    .collect();
+                let (b0, coef) = ridge_closed_form(&x_tr, &y_tr, lam, true)?;
+                for &i in &va {
+                    let mut pred = b0;
+                    for j in 0..p {
+                        pred += coef[j] * x_cols[j][i];
+                    }
+                    let e = y[i] - pred;
+                    se_by_lam[l_idx] += e * e;
+                }
+            }
+        }
+    }
+
+    let mut best_idx = 2usize;
+    let mut best_se = f64::INFINITY;
+    for (l_idx, &se) in se_by_lam.iter().enumerate() {
+        if se < best_se {
+            best_se = se;
+            best_idx = l_idx;
         }
     }
     let _ = fit_lasso;
-    Ok(best_lam)
+    Ok(grid[best_idx])
 }
 
 // ---------------------------------------------------------------------------
@@ -1349,37 +1416,92 @@ fn fit_cart_tree(
     let mut best_feat = 0usize;
     let mut best_thresh = 0.0f64;
 
-    // Bin thresholds up to 24 quantiles when n_sub is large for O(n) split scanning
-    let mut vals_buf: Vec<(f64, f64)> = Vec::with_capacity(n_sub);
-    for &feat in &feat_candidates {
-        vals_buf.clear();
-        for &i in sample_indices {
-            vals_buf.push((x_cols[feat][i], y[i]));
-        }
-        vals_buf.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // O(n) 32-bin histogram splitting for large nodes (n_sub > 96), exact sorted scan for small nodes.
+    let mut vals_buf: Vec<(f64, f64)> = if n_sub <= 96 {
+        Vec::with_capacity(n_sub)
+    } else {
+        Vec::new()
+    };
+    const NBINS: usize = 32;
+    let mut bin_sum = [0.0f64; NBINS];
+    let mut bin_cnt = [0usize; NBINS];
+    let base_term = total_sum * total_sum / (n_sub as f64);
 
-        let mut left_sum = 0.0;
-        let mut left_cnt = 0usize;
-        for pos in 0..(n_sub - 1) {
-            left_sum += vals_buf[pos].1;
-            left_cnt += 1;
-            let right_cnt = n_sub - left_cnt;
-            if left_cnt < min_leaf || right_cnt < min_leaf {
+    for &feat in &feat_candidates {
+        let col = &x_cols[feat];
+        if n_sub > 96 {
+            let mut xmin = f64::INFINITY;
+            let mut xmax = f64::NEG_INFINITY;
+            for &i in sample_indices {
+                let v = col[i];
+                if v < xmin {
+                    xmin = v;
+                }
+                if v > xmax {
+                    xmax = v;
+                }
+            }
+            let span = xmax - xmin;
+            if span <= 1e-12 {
                 continue;
             }
-            let x_cur = vals_buf[pos].0;
-            let x_nxt = vals_buf[pos + 1].0;
-            if (x_nxt - x_cur).abs() <= 1e-12 {
-                continue;
+            bin_sum.fill(0.0);
+            bin_cnt.fill(0);
+            let scale = ((NBINS - 1) as f64) / span;
+            for &i in sample_indices {
+                let b = (((col[i] - xmin) * scale) as usize).min(NBINS - 1);
+                bin_sum[b] += y[i];
+                bin_cnt[b] += 1;
             }
-            let right_sum = total_sum - left_sum;
-            let left_sse_red = left_sum * left_sum / (left_cnt as f64);
-            let right_sse_red = right_sum * right_sum / (right_cnt as f64);
-            let gain = left_sse_red + right_sse_red - total_sum * total_sum / (n_sub as f64);
-            if gain > best_gain {
-                best_gain = gain;
-                best_feat = feat;
-                best_thresh = 0.5 * (x_cur + x_nxt);
+            let mut left_sum = 0.0;
+            let mut left_cnt = 0usize;
+            for b in 0..(NBINS - 1) {
+                left_sum += bin_sum[b];
+                left_cnt += bin_cnt[b];
+                let right_cnt = n_sub - left_cnt;
+                if left_cnt < min_leaf || right_cnt < min_leaf {
+                    continue;
+                }
+                let right_sum = total_sum - left_sum;
+                let gain = left_sum * left_sum / (left_cnt as f64)
+                    + right_sum * right_sum / (right_cnt as f64)
+                    - base_term;
+                if gain > best_gain {
+                    best_gain = gain;
+                    best_feat = feat;
+                    best_thresh = xmin + ((b as f64) + 0.5) / scale;
+                }
+            }
+        } else {
+            vals_buf.clear();
+            for &i in sample_indices {
+                vals_buf.push((col[i], y[i]));
+            }
+            vals_buf.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            let mut left_sum = 0.0;
+            let mut left_cnt = 0usize;
+            for pos in 0..(n_sub - 1) {
+                left_sum += vals_buf[pos].1;
+                left_cnt += 1;
+                let right_cnt = n_sub - left_cnt;
+                if left_cnt < min_leaf || right_cnt < min_leaf {
+                    continue;
+                }
+                let x_cur = vals_buf[pos].0;
+                let x_nxt = vals_buf[pos + 1].0;
+                if (x_nxt - x_cur).abs() <= 1e-12 {
+                    continue;
+                }
+                let right_sum = total_sum - left_sum;
+                let gain = left_sum * left_sum / (left_cnt as f64)
+                    + right_sum * right_sum / (right_cnt as f64)
+                    - base_term;
+                if gain > best_gain {
+                    best_gain = gain;
+                    best_feat = feat;
+                    best_thresh = 0.5 * (x_cur + x_nxt);
+                }
             }
         }
     }

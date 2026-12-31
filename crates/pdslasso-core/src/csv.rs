@@ -1,4 +1,5 @@
-//! Zero-dependency CSV table parser for numeric & categorical econometric datasets.
+//! Zero-dependency CSV table parser for numeric & categorical econometric datasets,
+//! including native real-world missing-value handling (empty cells, `.`, `NA`, `NaN`, `null`).
 
 use crate::error::{PdslassoError, Result};
 use std::collections::BTreeMap;
@@ -14,6 +15,35 @@ pub struct CsvTable {
     pub raw_columns: BTreeMap<String, Vec<String>>,
 }
 
+/// Complete-case extracted numeric and categorical columns after listwise deletion of missing rows.
+#[derive(Debug, Clone)]
+pub struct CompleteCaseData {
+    /// Extracted finite numeric columns keyed by column name.
+    pub numeric: BTreeMap<String, Vec<f64>>,
+    /// Extracted categorical/ID columns mapped to contiguous `0..G` indices.
+    pub ids: BTreeMap<String, Vec<usize>>,
+    /// Original 0-based row indices retained after listwise deletion.
+    pub kept_rows: Vec<usize>,
+    /// Total input rows before missing-value filtering.
+    pub n_total: usize,
+    /// Number of complete-case rows retained.
+    pub n_kept: usize,
+    /// Number of rows dropped due to missing or non-finite values.
+    pub n_dropped: usize,
+}
+
+/// Returns true if a trimmed CSV cell represents a missing value (Stata `.`, R `NA`, `NaN`, `null`, or blank).
+#[inline]
+pub fn is_missing_token(trimmed: &str) -> bool {
+    if trimmed.is_empty() || trimmed == "." {
+        return true;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "na" | "n/a" | "nan" | "null" | "none" | ".a" | ".b" | ".c"
+    )
+}
+
 impl CsvTable {
     /// Parses CSV text with a header row (supports quoted fields and `\r\n` / `\n`).
     pub fn parse(input: &str) -> Result<Self> {
@@ -22,7 +52,10 @@ impl CsvTable {
             return Err(PdslassoError::ParseError("empty CSV input".to_string()));
         }
         let header_line = lines.remove(0);
-        let headers = parse_csv_row(&header_line)?;
+        let headers: Vec<String> = parse_csv_row(&header_line)?
+            .into_iter()
+            .map(|h| h.trim().trim_start_matches('\u{feff}').to_string())
+            .collect();
         if headers.is_empty() {
             return Err(PdslassoError::ParseError(
                 "CSV header row is empty".to_string(),
@@ -64,8 +97,24 @@ impl CsvTable {
         })
     }
 
-    /// Extracts a numeric `f64` column by name.
+    /// Extracts a numeric `f64` column by name (errors if any cell is missing or non-finite).
     pub fn f64_column(&self, name: &str) -> Result<Vec<f64>> {
+        let opt_col = self.f64_column_opt(name)?;
+        let mut out = Vec::with_capacity(opt_col.len());
+        for (i, v_opt) in opt_col.into_iter().enumerate() {
+            let v = v_opt.ok_or_else(|| {
+                PdslassoError::InvalidInput(format!(
+                    "column '{name}' row {} contains missing or non-finite value",
+                    i + 1
+                ))
+            })?;
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    /// Extracts an optional numeric `f64` column by name, mapping missing tokens (blank, `.`, `NA`, `NaN`, `null`) to `None`.
+    pub fn f64_column_opt(&self, name: &str) -> Result<Vec<Option<f64>>> {
         let raw = self
             .raw_columns
             .get(name)
@@ -73,19 +122,21 @@ impl CsvTable {
         let mut out = Vec::with_capacity(raw.len());
         for (i, s) in raw.iter().enumerate() {
             let trimmed = s.trim();
+            if is_missing_token(trimmed) {
+                out.push(None);
+                continue;
+            }
             let v: f64 = trimmed.parse().map_err(|_| {
                 PdslassoError::ParseError(format!(
                     "column '{name}' row {}: cannot parse '{trimmed}' as f64",
                     i + 1
                 ))
             })?;
-            if !v.is_finite() {
-                return Err(PdslassoError::InvalidInput(format!(
-                    "column '{name}' row {} contains non-finite value",
-                    i + 1
-                )));
+            if v.is_finite() {
+                out.push(Some(v));
+            } else {
+                out.push(None);
             }
-            out.push(v);
         }
         Ok(out)
     }
@@ -105,6 +156,90 @@ impl CsvTable {
             out.push(id);
         }
         Ok(out)
+    }
+
+    /// Extracts an optional categorical/ID column where missing tokens map to `None`.
+    pub fn id_column_opt(&self, name: &str) -> Result<Vec<Option<String>>> {
+        let raw = self
+            .raw_columns
+            .get(name)
+            .ok_or_else(|| PdslassoError::InvalidInput(format!("CSV missing column '{name}'")))?;
+        let mut out = Vec::with_capacity(raw.len());
+        for s in raw {
+            let key = s.trim();
+            if is_missing_token(key) {
+                out.push(None);
+            } else {
+                out.push(Some(key.to_string()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Extracts complete-case numeric and ID columns across all requested names via listwise deletion.
+    pub fn extract_complete_cases(
+        &self,
+        numeric_cols: &[&str],
+        id_cols: &[&str],
+    ) -> Result<CompleteCaseData> {
+        let mut parsed_num: Vec<(&str, Vec<Option<f64>>)> = Vec::with_capacity(numeric_cols.len());
+        for &name in numeric_cols {
+            parsed_num.push((name, self.f64_column_opt(name)?));
+        }
+        let mut parsed_id: Vec<(&str, Vec<Option<String>>)> = Vec::with_capacity(id_cols.len());
+        for &name in id_cols {
+            parsed_id.push((name, self.id_column_opt(name)?));
+        }
+
+        let mut kept_rows = Vec::with_capacity(self.nrows);
+        for row in 0..self.nrows {
+            let num_ok = parsed_num.iter().all(|(_, col)| col[row].is_some());
+            let id_ok = parsed_id.iter().all(|(_, col)| col[row].is_some());
+            if num_ok && id_ok {
+                kept_rows.push(row);
+            }
+        }
+
+        if kept_rows.is_empty() {
+            return Err(PdslassoError::InvalidInput(
+                "zero complete-case rows remaining after dropping missing values".to_string(),
+            ));
+        }
+
+        let n_kept = kept_rows.len();
+        let mut numeric = BTreeMap::new();
+        for (name, col) in parsed_num {
+            let mut vals = Vec::with_capacity(n_kept);
+            for &r in &kept_rows {
+                if let Some(v) = col[r] {
+                    vals.push(v);
+                }
+            }
+            numeric.insert(name.to_string(), vals);
+        }
+
+        let mut ids = BTreeMap::new();
+        for (name, col) in parsed_id {
+            let mut map: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut vals = Vec::with_capacity(n_kept);
+            for &r in &kept_rows {
+                if let Some(ref key) = col[r] {
+                    let next_id = map.len();
+                    let mapped = *map.entry(key.as_str()).or_insert(next_id);
+                    vals.push(mapped);
+                }
+            }
+            ids.insert(name.to_string(), vals);
+        }
+
+        Ok(CompleteCaseData {
+            numeric,
+            ids,
+            kept_rows,
+            n_total: self.nrows,
+            n_kept,
+            n_dropped: self.nrows - n_kept,
+        })
     }
 }
 

@@ -3,12 +3,13 @@
 //! (Belloni-Chernozhukov-Hansen 2014; Belloni-Chernozhukov-Wei 2016).
 
 use crate::error::{PdslassoError, Result};
+use crate::lasso::PreparedX;
 use crate::linalg::{
     absorb_hdfe, chi2_sf, invert_matrix, norm_cdf, ols_fit, ols_vcov, partial_out_controls,
     remap_ids, solve_linear_system, t_two_sided_pvalue, validate_clusters, validate_xy,
     weighted_mean_sd, SplitMix64, VceType,
 };
-use crate::rlasso::{fit_rlasso, RlassoConfig, RlassoScoreMode};
+use crate::rlasso::{fit_rlasso, fit_rlasso_with_prepared_x, RlassoConfig, RlassoScoreMode};
 
 /// Estimation strategy for high-dimensional treatment-effect linear models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -112,7 +113,7 @@ pub fn fit_pds_ols(
     let (_, p) = validate_xy(y, x_cols)?;
     let k_d = d_cols.len();
 
-    if config.vce == VceType::Cluster || config.rlasso.score_mode == RlassoScoreMode::Cluster {
+    if config.vce.requires_clusters() || config.rlasso.score_mode == RlassoScoreMode::Cluster {
         let cl = clusters.ok_or_else(|| {
             PdslassoError::InvalidInput("Cluster VCE requires cluster IDs".to_string())
         })?;
@@ -160,27 +161,66 @@ pub fn fit_pds_ols(
 
     let mut rlasso_cfg = config.rlasso.clone();
     rlasso_cfg.intercept = eff_intercept;
-    if config.vce == VceType::Cluster && rlasso_cfg.score_mode != RlassoScoreMode::Cluster {
+    if config.vce.requires_clusters() && rlasso_cfg.score_mode != RlassoScoreMode::Cluster {
         rlasso_cfg.score_mode = RlassoScoreMode::Cluster;
     }
 
+    let gamma = match rlasso_cfg.gamma {
+        Some(g) => g,
+        None => (0.1 / ((n.max(4) as f64).ln())).clamp(1e-4, 0.2),
+    };
+
     match config.method {
         PdsMethod::DoubleSelection => {
-            // Outcome selection: Y ~ X (or Y ~ D + X if controls not partialled; BCH 2014 runs Y ~ X)
-            let res_y = fit_rlasso(&x_w, &y_w, None, None, weights, clusters, &rlasso_cfg)?;
-            let selected_y = res_y.active_set.clone();
+            let (selected_y, selected_d) = if p == 0 {
+                (Vec::new(), vec![Vec::new(); k_d])
+            } else {
+                // Build standardized SoA PreparedX ONCE and share across Y ~ X and all D_k ~ X
+                let px = PreparedX::build(
+                    &x_w,
+                    n,
+                    weights,
+                    eff_intercept,
+                    rlasso_cfg.standardize,
+                    config.threads,
+                )?;
+                let res_y = fit_rlasso_with_prepared_x(
+                    &px,
+                    &x_w,
+                    &y_w,
+                    weights,
+                    clusters,
+                    &rlasso_cfg,
+                    eff_intercept,
+                    gamma,
+                    config.threads,
+                )?;
+                let mut sel_d = Vec::with_capacity(k_d);
+                for dk in &d_w {
+                    let rd = fit_rlasso_with_prepared_x(
+                        &px,
+                        &x_w,
+                        dk,
+                        weights,
+                        clusters,
+                        &rlasso_cfg,
+                        eff_intercept,
+                        gamma,
+                        config.threads,
+                    )?;
+                    sel_d.push(rd.active_set);
+                }
+                (res_y.active_set, sel_d)
+            };
 
-            let mut selected_d = Vec::with_capacity(k_d);
             let mut union_mask = vec![false; p];
             for &j in &selected_y {
                 union_mask[j] = true;
             }
-            for dk in &d_w {
-                let res_d = fit_rlasso(&x_w, dk, None, None, weights, clusters, &rlasso_cfg)?;
-                for &j in &res_d.active_set {
+            for sd in &selected_d {
+                for &j in sd {
                     union_mask[j] = true;
                 }
-                selected_d.push(res_d.active_set);
             }
             let selected_union: Vec<usize> = (0..p).filter(|&j| union_mask[j]).collect();
 
@@ -209,23 +249,61 @@ pub fn fit_pds_ols(
             )
         }
         PdsMethod::PartiallingOut => {
-            let res_y = fit_rlasso(&x_w, &y_w, None, None, weights, clusters, &rlasso_cfg)?;
-            let selected_y = res_y.active_set.clone();
-            let y_tilde = res_y.post_residuals;
+            let (selected_y, y_tilde, selected_d, d_tilde) = if p == 0 {
+                let oy = ols_fit(&[], &y_w, weights, eff_intercept, false)?;
+                let mut dt = Vec::with_capacity(k_d);
+                for dk in &d_w {
+                    dt.push(ols_fit(&[], dk, weights, eff_intercept, false)?.residuals);
+                }
+                (Vec::new(), oy.residuals, vec![Vec::new(); k_d], dt)
+            } else {
+                let px = PreparedX::build(
+                    &x_w,
+                    n,
+                    weights,
+                    eff_intercept,
+                    rlasso_cfg.standardize,
+                    config.threads,
+                )?;
+                let res_y = fit_rlasso_with_prepared_x(
+                    &px,
+                    &x_w,
+                    &y_w,
+                    weights,
+                    clusters,
+                    &rlasso_cfg,
+                    eff_intercept,
+                    gamma,
+                    config.threads,
+                )?;
+                let mut dt = Vec::with_capacity(k_d);
+                let mut sd = Vec::with_capacity(k_d);
+                for dk in &d_w {
+                    let rd = fit_rlasso_with_prepared_x(
+                        &px,
+                        &x_w,
+                        dk,
+                        weights,
+                        clusters,
+                        &rlasso_cfg,
+                        eff_intercept,
+                        gamma,
+                        config.threads,
+                    )?;
+                    sd.push(rd.active_set);
+                    dt.push(rd.post_residuals);
+                }
+                (res_y.active_set, res_y.post_residuals, sd, dt)
+            };
 
-            let mut d_tilde = Vec::with_capacity(k_d);
-            let mut selected_d = Vec::with_capacity(k_d);
             let mut union_mask = vec![false; p];
             for &j in &selected_y {
                 union_mask[j] = true;
             }
-            for dk in &d_w {
-                let res_d = fit_rlasso(&x_w, dk, None, None, weights, clusters, &rlasso_cfg)?;
-                for &j in &res_d.active_set {
+            for sd in &selected_d {
+                for &j in sd {
                     union_mask[j] = true;
                 }
-                selected_d.push(res_d.active_set);
-                d_tilde.push(res_d.post_residuals);
             }
             let selected_union: Vec<usize> = (0..p).filter(|&j| union_mask[j]).collect();
 
@@ -632,7 +710,7 @@ pub fn fit_ds_glm(
         }
     }
 
-    if config.vce == VceType::Cluster || config.rlasso.score_mode == RlassoScoreMode::Cluster {
+    if config.vce.requires_clusters() || config.rlasso.score_mode == RlassoScoreMode::Cluster {
         let cl = clusters.ok_or_else(|| {
             PdslassoError::InvalidInput("Cluster VCE requires cluster IDs".to_string())
         })?;
@@ -672,7 +750,7 @@ pub fn fit_ds_glm(
 
     let mut rlasso_cfg = config.rlasso.clone();
     rlasso_cfg.intercept = config.intercept;
-    if config.vce == VceType::Cluster && rlasso_cfg.score_mode != RlassoScoreMode::Cluster {
+    if config.vce.requires_clusters() && rlasso_cfg.score_mode != RlassoScoreMode::Cluster {
         rlasso_cfg.score_mode = RlassoScoreMode::Cluster;
     }
 
@@ -983,7 +1061,7 @@ fn fit_cross_fit_orthogonal_glm(
         VceType::Homoskedastic => {
             meat.copy_from_slice(&jac);
         }
-        VceType::Cluster => {
+        VceType::Cluster | VceType::Crv2 | VceType::Crv3 => {
             let cl = clusters.ok_or_else(|| {
                 PdslassoError::InvalidInput("Cluster VCE requires cluster IDs".to_string())
             })?;
@@ -1273,7 +1351,7 @@ fn fit_unpenalized_glm(
         bread
     } else {
         let mut meat = vec![0.0; k * k];
-        if vce == VceType::Cluster {
+        if vce.requires_clusters() {
             let cl = clusters.ok_or_else(|| {
                 PdslassoError::InvalidInput("Cluster VCE requires cluster IDs".to_string())
             })?;

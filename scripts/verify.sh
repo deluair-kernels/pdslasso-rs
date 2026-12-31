@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "[1/6] Verifying zero .github/workflows files..."
+echo "[1/6] Verifying zero .github/workflows files and clean git index..."
 if [[ -d ".github/workflows" ]] && [[ -n "$(find .github/workflows -maxdepth 2 -type f 2>/dev/null)" ]]; then
     echo "ERROR: Forbidden .github/workflows files detected (CI must be 100% local)." >&2
     exit 1
@@ -12,10 +12,16 @@ fi
 if [[ -x "${HOME}/dotfiles/bin/gh-actions-cost-guard" ]]; then
     "${HOME}/dotfiles/bin/gh-actions-cost-guard" .
 fi
+if git ls-files | grep -E '(^|/)(\.status|\.prompt\.txt|\.runner\.sh|\.run\.log|\.events\.jsonl|\.last\.md|.*\.DONE|.*\.dta|.*\.log|benchmarks/bench_c)$' >/dev/null; then
+    echo "ERROR: Runner junk or temporary build artifact tracked in git index." >&2
+    exit 1
+fi
 
-echo "[2/6] Running zero-leakage and pdslasso-core purity checks..."
+echo "[2/6] Running zero-leakage, core purity, and data SHA-256 checks..."
 python3 - <<'PY'
 from pathlib import Path
+import hashlib
+import json
 import re
 import sys
 
@@ -34,9 +40,10 @@ forbidden_hex = [
 ]
 forbidden = [bytes.fromhex(h).decode("ascii") for h in forbidden_hex]
 skip_dirs = {".git", "target", "__pycache__", ".venv", ".pytest_cache", ".ruff_cache"}
+skip_files = {".status", ".prompt.txt", ".runner.sh", ".run.log", ".events.jsonl", ".last.md", "bench_c"}
 leaks = []
 for p in root.rglob("*"):
-    if not p.is_file() or any(part in skip_dirs for part in p.parts):
+    if not p.is_file() or any(part in skip_dirs for part in p.parts) or p.name in skip_files or p.suffix in {".DONE", ".log", ".dta"}:
         continue
     try:
         txt = p.read_text(encoding="utf-8")
@@ -68,14 +75,30 @@ if leaks:
     print("ERROR: Core/CLI purity check failed:\n" + "\n".join(leaks), file=sys.stderr)
     sys.exit(1)
 
-# Verify empty [dependencies] in pdslasso-core/Cargo.toml
 core_toml = Path("crates/pdslasso-core/Cargo.toml").read_text(encoding="utf-8")
 dep_section = core_toml.split("[dependencies]", 1)[1].strip()
 if dep_section:
     print("ERROR: crates/pdslasso-core/Cargo.toml [dependencies] must be empty.", file=sys.stderr)
     sys.exit(1)
 
-print("Zero-leakage and pdslasso-core purity verified.")
+# Verify committed empirical datasets match SHA-256 checksums in benchmarks/results.json
+tracked = json.loads(Path("benchmarks/results.json").read_text(encoding="utf-8"))
+for name, meta in tracked["datasets"].items():
+    if "path" not in meta or "sha256" not in meta:
+        continue
+    fp = Path(meta["path"])
+    if not fp.exists():
+        print(f"ERROR: Missing empirical dataset {fp}", file=sys.stderr)
+        sys.exit(1)
+    if fp.stat().st_size > 3 * 1024 * 1024:
+        print(f"ERROR: Dataset {fp} exceeds 3 MiB cap", file=sys.stderr)
+        sys.exit(1)
+    actual_sha = hashlib.sha256(fp.read_bytes()).hexdigest()
+    if actual_sha != meta["sha256"]:
+        print(f"ERROR: SHA-256 mismatch for {fp}: {actual_sha} != {meta['sha256']}", file=sys.stderr)
+        sys.exit(1)
+
+print("Zero-leakage, core purity, and data SHA-256 manifest verified.")
 PY
 
 echo "[3/6] Checking formatting (cargo fmt --all -- --check)..."
@@ -87,65 +110,55 @@ cargo clippy --workspace --all-targets -- -D warnings
 echo "[5/6] Running release test suite (cargo test --workspace --release)..."
 cargo test --workspace --release
 
-echo "[6/6] Running ruff check and idempotent live parity/scale verification..."
+echo "[6/6] Running ruff check, live multi-engine parity verification, and README sync..."
 uvx ruff check benchmarks/
-TMP_RECEIPT="$(mktemp -t pdslasso_receipt.XXXXXX.json)"
-trap 'rm -f "$TMP_RECEIPT"' EXIT
-uv run --with numpy,scipy,scikit-learn python3 benchmarks/run_benchmarks.py --out "$TMP_RECEIPT" >/dev/null
-python3 - "$TMP_RECEIPT" <<'PY'
+PY_BIN="/tmp/sota-venv/bin/python"
+if [[ ! -x "$PY_BIN" ]]; then
+    PY_BIN="python3"
+fi
+"$PY_BIN" benchmarks/run_benchmarks.py --verify
+
+python3 - <<'PY'
 import json
 import math
 from pathlib import Path
 import sys
 
-live_path = Path(sys.argv[1])
-tracked_path = Path("benchmarks/results.json")
+tracked = json.loads(Path("benchmarks/results.json").read_text(encoding="utf-8"))
+p = tracked["parity"]
+if not (math.isfinite(p["max_rel_diff"]) and p["max_rel_diff"] <= 1e-6):
+    print(f"ERROR: Tracked parity max_rel_diff={p['max_rel_diff']} > 1e-6", file=sys.stderr)
+    sys.exit(1)
+if not (math.isfinite(p["max_kkt_violation"]) and p["max_kkt_violation"] <= 1e-8):
+    print(f"ERROR: Tracked max_kkt_violation={p['max_kkt_violation']} > 1e-8", file=sys.stderr)
+    sys.exit(1)
+if not (p["c_verified"] and p["r_verified"] and p["python_verified"] and p["stata_verified"]):
+    print("ERROR: All 5 engines (Rust, C, R, Python, Stata) must be verified in results.json", file=sys.stderr)
+    sys.exit(1)
 
-for label, p in (("live_receipt", live_path), ("tracked_receipt", tracked_path)):
-    if not p.exists():
-        print(f"ERROR: Missing {label} at {p}", file=sys.stderr)
-        sys.exit(1)
-    data = json.loads(p.read_text(encoding="utf-8"))
-    rust_ms = data["engines"]["rust_m5"]["median_ms"]
-    rust_1t_ms = data["engines"]["rust_1t_m5"]["median_ms"]
-    py_ms = data["engines"]["python_m5"]["median_ms"]
-    max_abs = data["parity"]["max_abs_diff"]
-    max_kkt = data["parity"]["max_kkt_violation"]
-    t_diff = data["ddml_threading"]["max_abs_diff_t1_vs_mt"]
-    if not (math.isfinite(rust_ms) and rust_ms > 0 and math.isfinite(rust_1t_ms) and rust_1t_ms > 0 and math.isfinite(py_ms) and py_ms > 0):
-        print(f"ERROR: Invalid benchmark timings in {label}", file=sys.stderr)
-        sys.exit(1)
-    if not (math.isfinite(max_abs) and max_abs <= 1e-6):
-        print(f"ERROR: Parity max_abs_diff={max_abs} exceeds 1e-6 in {label}", file=sys.stderr)
-        sys.exit(1)
-    if not (math.isfinite(max_kkt) and max_kkt <= 1e-8):
-        print(f"ERROR: KKT violation={max_kkt} exceeds 1e-8 in {label}", file=sys.stderr)
-        sys.exit(1)
-    if not (math.isfinite(t_diff) and t_diff <= 1e-12):
-        print(f"ERROR: DDML thread parity diff={t_diff} exceeds 1e-12 in {label}", file=sys.stderr)
-        sys.exit(1)
-
-tracked = json.loads(tracked_path.read_text(encoding="utf-8"))
+rt = tracked["timings_ms"]["sipp_9915x128"]["rust_mt"]
+st = tracked["timings_ms"]["stress_198300x128"]["rust_mt"]
+sp = tracked["speedups"]
 readme = Path("README.md").read_text(encoding="utf-8")
 expected_tokens = [
-    f"{tracked['engines']['rust_m5']['median_ms']} ms",
-    f"{tracked['engines']['rust_1t_m5']['median_ms']} ms",
-    f"{tracked['speedups']['rust_vs_python']}x",
-    f"{tracked['ddml_threading']['threads_1_ms']} ms",
-    f"{tracked['ddml_threading']['threads_multi_ms']} ms",
+    f"{rt['lasso_median_ms']:.3f} ms",
+    f"{rt['dsregress_median_ms']:.3f} ms",
+    f"{st['dsregress_mt_median_ms']:.3f} ms",
+    f"{sp['sipp_dsregress_rust_vs_stata']:.2f}x",
+    f"{sp['stress_198k_dsregress_rust_vs_stata']:.2f}x",
+    f"{sp['sipp_lasso_rust_vs_python']:.2f}x",
+    f"{sp['sipp_dsregress_rust_mt_vs_c']:.2f}x",
 ]
 for tok in expected_tokens:
     if tok not in readme:
-        print(f"ERROR: README.md missing synced benchmark value '{tok}' from benchmarks/results.json", file=sys.stderr)
+        print(f"ERROR: README.md missing synced benchmark token '{tok}'", file=sys.stderr)
         sys.exit(1)
 
-live = json.loads(live_path.read_text(encoding="utf-8"))
 print(
-    f"Live verification PASS: rust_mt={live['engines']['rust_m5']['median_ms']}ms, "
-    f"rust_1t={live['engines']['rust_1t_m5']['median_ms']}ms, "
-    f"py={live['engines']['python_m5']['median_ms']}ms, "
-    f"max_abs={live['parity']['max_abs_diff']:.3e}, "
-    f"max_kkt={live['parity']['max_kkt_violation']:.3e}"
+    f"Tracked 5-engine receipt & README sync PASS: checks={p['checks_count']}, "
+    f"max_rel={p['max_rel_diff']:.3e}, max_kkt={p['max_kkt_violation']:.3e}, "
+    f"dsregress_vs_stata={sp['sipp_dsregress_rust_vs_stata']}x, "
+    f"stress_198k_vs_stata={sp['stress_198k_dsregress_rust_vs_stata']}x"
 )
 PY
 

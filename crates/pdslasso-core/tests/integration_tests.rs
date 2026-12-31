@@ -772,3 +772,199 @@ fn test_nnls_and_edge_case_guards() {
     .is_err());
     let _ = (norm2(&[3.0, 4.0]), VceType::Hc3);
 }
+
+#[test]
+fn test_real_nlsw88_missing_values_and_vce_suite_parity() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let csv_path = manifest_dir.join("../../data/nlsw88.csv");
+    let raw = std::fs::read_to_string(&csv_path).expect("read data/nlsw88.csv");
+    let table = pdslasso_core::CsvTable::parse(&raw).expect("parse nlsw88.csv");
+    assert_eq!(table.nrows, 2246);
+
+    let cc = table
+        .extract_complete_cases(
+            &[
+                "wage", "union", "age", "grade", "ttl_exp", "tenure", "south",
+            ],
+            &["industry"],
+        )
+        .expect("complete cases nlsw88");
+    assert_eq!(cc.n_total, 2246);
+    assert!(cc.n_dropped > 350, "expected real missing rows dropped");
+    assert_eq!(cc.n_kept, 1853);
+
+    let y = &cc.numeric["wage"];
+    let x_cols = vec![
+        cc.numeric["union"].clone(),
+        cc.numeric["age"].clone(),
+        cc.numeric["grade"].clone(),
+        cc.numeric["ttl_exp"].clone(),
+        cc.numeric["tenure"].clone(),
+        cc.numeric["south"].clone(),
+    ];
+    let clusters = &cc.ids["industry"];
+
+    let fit = ols_fit(&x_cols, y, None, true, true).expect("ols nlsw88");
+    let find_union_se = |vce: VceType| -> f64 {
+        let vc = pdslasso_core::linalg::ols_vcov(&fit, &x_cols, true, vce, Some(clusters))
+            .expect("ols_vcov");
+        let union_pos = fit
+            .kept_cols
+            .iter()
+            .position(|&c| c == 0)
+            .expect("union kept")
+            + 1;
+        vc[union_pos * fit.rank + union_pos].sqrt()
+    };
+
+    // Exact cross-verified values against R 4.6.2 (sandwich + clubSandwich) on data/nlsw88.csv
+    assert!((find_union_se(VceType::Hc0) - 0.2102271).abs() < 1e-6);
+    assert!((find_union_se(VceType::Hc1) - 0.2106253).abs() < 1e-6);
+    assert!((find_union_se(VceType::Hc2) - 0.2107478).abs() < 1e-6);
+    assert!((find_union_se(VceType::Hc3) - 0.2112701).abs() < 1e-6);
+    assert!((find_union_se(VceType::Cluster) - 0.4174370).abs() < 1e-6);
+    assert!((find_union_se(VceType::Crv2) - 0.5151853).abs() < 1e-6);
+    assert!((find_union_se(VceType::Crv3) - 0.6800993).abs() < 1e-6);
+    assert!((find_union_se(VceType::Hac { lags: Some(4) }) - 0.2202872).abs() < 1e-6);
+
+    let se_wb = find_union_se(VceType::WildBootstrap {
+        reps: 299,
+        seed: 42,
+    });
+    assert!(se_wb > 0.25 && se_wb < 0.70, "wild cluster SE={se_wb}");
+}
+
+#[test]
+fn test_real_sipp401k_and_mroz_end_to_end_and_rank_deficiency() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+    // 1. SIPP 1991 401(k): expand 8 raw covariates into p=128 BCH dictionary
+    let sipp_raw =
+        std::fs::read_to_string(manifest_dir.join("../../data/sipp1991_401k.csv")).expect("sipp");
+    let sipp = pdslasso_core::CsvTable::parse(&sipp_raw).expect("parse sipp");
+    assert_eq!(sipp.nrows, 9915);
+    let y_tfa = sipp.f64_column("net_tfa").expect("net_tfa");
+    let d_e401 = sipp.f64_column("e401").expect("e401");
+    let d_p401 = sipp.f64_column("p401").expect("p401");
+    let raw_names: Vec<String> = [
+        "age", "inc", "fsize", "educ", "db", "marr", "twoearn", "hown",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    let raw_cols: Vec<Vec<f64>> = raw_names
+        .iter()
+        .map(|nm| sipp.f64_column(nm).expect("col"))
+        .collect();
+    let basis = pdslasso_core::expand_basis(
+        &raw_cols,
+        &raw_names,
+        &pdslasso_core::BasisConfig {
+            poly_degree: 4,
+            n_spline_knots: 8,
+            include_interactions: true,
+            include_quad_interactions: true,
+            max_features: Some(128),
+            min_sd: 1e-10,
+        },
+    )
+    .expect("expand basis");
+    assert_eq!(basis.cols.len(), 128);
+
+    // Add an intentionally rank-deficient duplicate column to verify pivoted QR stability
+    let mut x_with_dup = basis.cols.clone();
+    x_with_dup.push(basis.cols[0].clone());
+
+    let pds = fit_pds_ols(
+        &y_tfa,
+        std::slice::from_ref(&d_e401),
+        &x_with_dup,
+        None,
+        None,
+        None,
+        None,
+        &PdsConfig::default(),
+    )
+    .expect("sipp dsregress");
+    // Canonical 401(k) eligibility effect on net_tfa is strongly positive (~$5k-$10k)
+    assert!(
+        pds.coef[0] > 4000.0 && pds.coef[0] < 12000.0,
+        "SIPP dsregress coef={}",
+        pds.coef[0]
+    );
+    assert!(pds.p_value[0] < 0.001);
+
+    // IV: participation p401 instrumented by eligibility e401
+    let iv = fit_iv_lasso(
+        &y_tfa,
+        &[d_p401],
+        &[d_e401],
+        &basis.cols,
+        None,
+        None,
+        None,
+        None,
+        &IvLassoConfig {
+            method: IvLassoMethod::PartiallingOut,
+            chs_bootstrap_reps: 200,
+            ..IvLassoConfig::default()
+        },
+    )
+    .expect("sipp poivregress");
+    assert!(
+        iv.coef[0] > pds.coef[0],
+        "LATE ({}) should exceed ITT ({}) since P(p401|e401) < 1",
+        iv.coef[0],
+        pds.coef[0]
+    );
+    assert!(iv.first_stage_f[0] > 1000.0);
+
+    // 2. Mroz (1987): 325 real missing lwage rows automatically dropped -> 428 working women
+    let mroz_raw = std::fs::read_to_string(manifest_dir.join("../../data/mroz.csv")).expect("mroz");
+    let mroz = pdslasso_core::CsvTable::parse(&mroz_raw).expect("parse mroz");
+    let cc_mroz = mroz
+        .extract_complete_cases(
+            &[
+                "lwage", "educ", "motheduc", "fatheduc", "huseduc", "exper", "expersq", "age",
+                "kidslt6", "kidsge6", "nwifeinc", "unem", "city",
+            ],
+            &[],
+        )
+        .expect("mroz complete cases");
+    assert_eq!(cc_mroz.n_kept, 428);
+    assert_eq!(cc_mroz.n_dropped, 325);
+    let iv_mroz = fit_iv_lasso(
+        &cc_mroz.numeric["lwage"],
+        &[cc_mroz.numeric["educ"].clone()],
+        &[
+            cc_mroz.numeric["motheduc"].clone(),
+            cc_mroz.numeric["fatheduc"].clone(),
+            cc_mroz.numeric["huseduc"].clone(),
+        ],
+        &[
+            cc_mroz.numeric["exper"].clone(),
+            cc_mroz.numeric["expersq"].clone(),
+            cc_mroz.numeric["age"].clone(),
+            cc_mroz.numeric["kidslt6"].clone(),
+            cc_mroz.numeric["kidsge6"].clone(),
+            cc_mroz.numeric["nwifeinc"].clone(),
+            cc_mroz.numeric["unem"].clone(),
+            cc_mroz.numeric["city"].clone(),
+        ],
+        None,
+        None,
+        None,
+        None,
+        &IvLassoConfig {
+            method: IvLassoMethod::PostDoubleSelection,
+            chs_bootstrap_reps: 200,
+            ..IvLassoConfig::default()
+        },
+    )
+    .expect("mroz ivlasso");
+    assert!(
+        iv_mroz.coef[0] > 0.0 && iv_mroz.coef[0] < 0.25,
+        "Mroz returns to schooling IV coef={}",
+        iv_mroz.coef[0]
+    );
+}

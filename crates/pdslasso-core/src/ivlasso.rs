@@ -4,12 +4,13 @@
 //! weak-IV test, and Anderson-Rubin (AR) weak-IV-robust test/CI.
 
 use crate::error::{PdslassoError, Result};
+use crate::lasso::PreparedX;
 use crate::linalg::{
     absorb_hdfe, chi2_sf, dot, invert_matrix, norm2_sq, norm_cdf, ols_fit, partial_out_controls,
     remap_ids, solve_linear_system, t_two_sided_pvalue, validate_clusters, validate_xy, SplitMix64,
     VceType,
 };
-use crate::rlasso::{fit_rlasso, RlassoConfig, RlassoScoreMode};
+use crate::rlasso::{fit_rlasso, fit_rlasso_with_prepared_x, RlassoConfig, RlassoScoreMode};
 
 /// Estimation method for high-dimensional IV regression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -152,7 +153,7 @@ pub fn fit_iv_lasso(
     let (_, p_x) = validate_xy(y, x_cols)?;
     let k_d = d_cols.len();
 
-    if config.vce == VceType::Cluster || config.rlasso.score_mode == RlassoScoreMode::Cluster {
+    if config.vce.requires_clusters() || config.rlasso.score_mode == RlassoScoreMode::Cluster {
         let cl = clusters.ok_or_else(|| {
             PdslassoError::InvalidInput("Cluster VCE requires cluster IDs".to_string())
         })?;
@@ -205,7 +206,7 @@ pub fn fit_iv_lasso(
 
     let mut rlasso_cfg = config.rlasso.clone();
     rlasso_cfg.intercept = eff_intercept;
-    if config.vce == VceType::Cluster && rlasso_cfg.score_mode != RlassoScoreMode::Cluster {
+    if config.vce.requires_clusters() && rlasso_cfg.score_mode != RlassoScoreMode::Cluster {
         rlasso_cfg.score_mode = RlassoScoreMode::Cluster;
     }
 
@@ -221,22 +222,49 @@ pub fn fit_iv_lasso(
         pds_union_x,
     ) = match config.method {
         IvLassoMethod::PostDoubleSelection | IvLassoMethod::PartiallingOut => {
+            let gamma = match rlasso_cfg.gamma {
+                Some(g) => g,
+                None => (0.1 / ((n.max(4) as f64).ln())).clamp(1e-4, 0.2),
+            };
+            let px_opt = if p_x > 0 {
+                Some(PreparedX::build(
+                    &x_w,
+                    n,
+                    weights,
+                    eff_intercept,
+                    rlasso_cfg.standardize,
+                    config.threads,
+                )?)
+            } else {
+                None
+            };
+
             // 1. Residualize Y on X
-            let (sel_y, y_res) = if p_x > 0 {
-                let ry = fit_rlasso(&x_w, &y_w, None, None, weights, clusters, &rlasso_cfg)?;
+            let (sel_y, y_res) = if let Some(ref px) = px_opt {
+                let ry = fit_rlasso_with_prepared_x(
+                    px,
+                    &x_w,
+                    &y_w,
+                    weights,
+                    clusters,
+                    &rlasso_cfg,
+                    eff_intercept,
+                    gamma,
+                    config.threads,
+                )?;
                 (ry.active_set, ry.post_residuals)
             } else {
                 let oy = ols_fit(&[], &y_w, weights, eff_intercept, false)?;
                 (Vec::new(), oy.residuals)
             };
 
-            // 2. Residualize each Z_m on X (parallelized across instruments when p_x > 0)
+            // 2. Residualize each Z_m on X (parallelized across instruments sharing PreparedX)
             let mut z_res = Vec::with_capacity(p_z);
             let mut x_union_mask = vec![false; p_x];
             for &j in &sel_y {
                 x_union_mask[j] = true;
             }
-            if p_x > 0 {
+            if let Some(ref px) = px_opt {
                 let n_threads = config
                     .threads
                     .unwrap_or_else(|| {
@@ -248,7 +276,17 @@ pub fn fit_iv_lasso(
                     .min(p_z);
                 if n_threads == 1 {
                     for zm in &z_w {
-                        let rz = fit_rlasso(&x_w, zm, None, None, weights, clusters, &rlasso_cfg)?;
+                        let rz = fit_rlasso_with_prepared_x(
+                            px,
+                            &x_w,
+                            zm,
+                            weights,
+                            clusters,
+                            &rlasso_cfg,
+                            eff_intercept,
+                            gamma,
+                            Some(1),
+                        )?;
                         for &j in &rz.active_set {
                             x_union_mask[j] = true;
                         }
@@ -271,8 +309,16 @@ pub fn fit_iv_lasso(
                                 for (local, s) in slice.iter_mut().enumerate() {
                                     let zm = &z_ref[start + local];
                                     *s = Some(
-                                        fit_rlasso(
-                                            x_ref, zm, None, None, weights, clusters, cfg_ref,
+                                        fit_rlasso_with_prepared_x(
+                                            px,
+                                            x_ref,
+                                            zm,
+                                            weights,
+                                            clusters,
+                                            cfg_ref,
+                                            eff_intercept,
+                                            gamma,
+                                            Some(1),
                                         )
                                         .map(|rz| (rz.active_set, rz.post_residuals)),
                                     );
@@ -300,17 +346,25 @@ pub fn fit_iv_lasso(
                 }
             }
 
-            // 3. Optimal instrument selection: D_k on (X, Z) -> get D_tilde_k and Z_opt_k
-            // Following BCCH (2012) & lassopack::ivlasso:
-            // First select X_k for D_k ~ X, and select Z_k for D_k ~ X + Z (or D_res_k ~ Z_res)
+            // 3. Optimal instrument selection: D_k on X (reusing PreparedX), then D_res_k ~ Z_res
             let mut d_res = Vec::with_capacity(k_d);
             let mut sel_d_x = Vec::with_capacity(k_d);
             let mut sel_z_d = Vec::with_capacity(k_d);
             let mut z_opt_cols = Vec::with_capacity(k_d);
 
             for dk in &d_w {
-                let (sdx, d_after_x) = if p_x > 0 {
-                    let rd = fit_rlasso(&x_w, dk, None, None, weights, clusters, &rlasso_cfg)?;
+                let (sdx, d_after_x) = if let Some(ref px) = px_opt {
+                    let rd = fit_rlasso_with_prepared_x(
+                        px,
+                        &x_w,
+                        dk,
+                        weights,
+                        clusters,
+                        &rlasso_cfg,
+                        eff_intercept,
+                        gamma,
+                        config.threads,
+                    )?;
                     for &j in &rd.active_set {
                         x_union_mask[j] = true;
                     }
@@ -790,13 +844,26 @@ fn exact_iv_2sls(
 
     let k = x_all.len();
     let m = z_all.len();
-    if k != m {
+    if m < k {
         return Err(PdslassoError::DimensionMismatch {
             expected: k,
             got: m,
-            context: "exact_iv_2sls optimal instruments".to_string(),
+            context: "exact_iv_2sls requires #instruments >= #regressors".to_string(),
         });
     }
+
+    // If over-identified (m > k), project each regressor onto Z via weighted OLS: X_hat = P_Z X
+    let z_eff: Vec<Vec<f64>> = if m > k {
+        let mut x_hat = Vec::with_capacity(k);
+        for xk in &x_all {
+            let fs = ols_fit(&z_all, xk, weights, false, false)?;
+            x_hat.push(fs.fitted);
+        }
+        x_hat
+    } else {
+        z_all
+    };
+    let z_all = z_eff;
 
     let w: Vec<f64> = weights.map(<[f64]>::to_vec).unwrap_or_else(|| vec![1.0; n]);
 
@@ -864,7 +931,7 @@ fn exact_iv_2sls(
                 }
             }
         }
-        VceType::Cluster => {
+        VceType::Cluster | VceType::Crv2 | VceType::Crv3 => {
             let cl = clusters.ok_or_else(|| {
                 PdslassoError::InvalidInput("Cluster VCE requires cluster IDs".to_string())
             })?;
@@ -994,7 +1061,7 @@ fn compute_weak_iv_diagnostics(
     let mut chs_sup = 0.0f64;
     let mut chs_boot_p = 1.0f64;
     if config.compute_chs_sup_score && p_z > 0 {
-        let mapped_cl = if config.vce == VceType::Cluster {
+        let mapped_cl = if config.vce.requires_clusters() {
             clusters.map(remap_ids)
         } else {
             None
@@ -1144,7 +1211,7 @@ fn eval_ar_stat(
     }
 
     let mut omega = vec![0.0; k_d * k_d];
-    if vce == VceType::Cluster {
+    if vce.requires_clusters() {
         let cl = clusters.ok_or_else(|| {
             PdslassoError::InvalidInput("Cluster AR requires cluster IDs".to_string())
         })?;
@@ -1226,7 +1293,7 @@ fn compute_single_ar_ci_95(
     }
 
     // Variance quadratic: v_0 - 2 * v_{01} * theta + v_1 * theta^2
-    let (v_0, v_01, v_1) = if vce == VceType::Cluster {
+    let (v_0, v_01, v_1) = if vce.requires_clusters() {
         let cl = clusters.ok_or_else(|| {
             PdslassoError::InvalidInput("Cluster AR CI requires cluster IDs".to_string())
         })?;

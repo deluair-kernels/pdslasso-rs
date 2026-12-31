@@ -14,10 +14,11 @@ use pdslasso_core::json::{
     JsonValue,
 };
 use pdslasso_core::{
-    cv_lasso, fit_ddml, fit_ds_glm, fit_iv_lasso, fit_lasso, fit_pds_ols, fit_rlasso, CsvTable,
-    DdmlConfig, DdmlModel, DsGlmConfig, DsGlmFamily, InteractiveEstimand, IvLassoConfig,
-    IvLassoMethod, LassoConfig, LassoMethod, LearnerKind, PdsConfig, PdsMethod, PdslassoError,
-    Result, RlassoConfig, RlassoPenaltyMode, RlassoScoreMode, StackingMethod, VceType,
+    cv_lasso, expand_basis, fit_ddml, fit_ds_glm, fit_iv_lasso, fit_lasso, fit_pds_ols, fit_rlasso,
+    BasisConfig, CsvTable, DdmlConfig, DdmlModel, DsGlmConfig, DsGlmFamily, InteractiveEstimand,
+    IvLassoConfig, IvLassoMethod, LassoConfig, LassoMethod, LearnerKind, PdsConfig, PdsMethod,
+    PdslassoError, Result, RlassoConfig, RlassoPenaltyMode, RlassoScoreMode, StackingMethod,
+    VceType,
 };
 
 fn main() -> ExitCode {
@@ -51,6 +52,8 @@ struct CliOpts {
     splits: Option<usize>,
     lambda: Option<f64>,
     alpha: Option<f64>,
+    poly_degree: Option<usize>,
+    hac_lags: Option<usize>,
 }
 
 fn run() -> Result<String> {
@@ -143,6 +146,20 @@ fn run() -> Result<String> {
                 })?;
                 opts.alpha = Some(v);
             }
+            "--poly" => {
+                i += 1;
+                let v: usize = next_arg(&args, i, "--poly")?.parse().map_err(|_| {
+                    PdslassoError::InvalidInput("--poly must be an integer >= 1".to_string())
+                })?;
+                opts.poly_degree = Some(v.max(1));
+            }
+            "--hac-lags" => {
+                i += 1;
+                let v: usize = next_arg(&args, i, "--hac-lags")?.parse().map_err(|_| {
+                    PdslassoError::InvalidInput("--hac-lags must be an integer".to_string())
+                })?;
+                opts.hac_lags = Some(v);
+            }
             other => {
                 return Err(PdslassoError::InvalidInput(format!(
                     "unknown argument '{other}'"
@@ -218,17 +235,6 @@ fn csv_to_payload(raw: &str, opts: &CliOpts) -> Result<JsonValue> {
         .as_deref()
         .or_else(|| table.headers.first().map(String::as_str))
         .ok_or_else(|| PdslassoError::InvalidInput("CSV has no y column".to_string()))?;
-    map.insert(
-        "y".to_string(),
-        f64_slice_to_json(&table.f64_column(y_name)?),
-    );
-    if !opts.d_cols.is_empty() {
-        let mut d_arr = Vec::with_capacity(opts.d_cols.len());
-        for name in &opts.d_cols {
-            d_arr.push(f64_slice_to_json(&table.f64_column(name)?));
-        }
-        map.insert("d_cols".to_string(), JsonValue::Array(d_arr));
-    }
     let x_names: Vec<String> = if !opts.x_cols.is_empty() {
         opts.x_cols.clone()
     } else {
@@ -246,37 +252,95 @@ fn csv_to_payload(raw: &str, opts: &CliOpts) -> Result<JsonValue> {
             .cloned()
             .collect()
     };
-    let mut x_arr = Vec::with_capacity(x_names.len());
-    for name in &x_names {
-        x_arr.push(f64_slice_to_json(&table.f64_column(name)?));
+
+    let mut num_names: Vec<&str> = Vec::new();
+    num_names.push(y_name);
+    for s in &opts.d_cols {
+        num_names.push(s.as_str());
     }
+    for s in &x_names {
+        num_names.push(s.as_str());
+    }
+    for s in &opts.z_cols {
+        num_names.push(s.as_str());
+    }
+    for s in &opts.ctrl_cols {
+        num_names.push(s.as_str());
+    }
+
+    let mut id_names: Vec<&str> = Vec::new();
+    for s in &opts.fe_cols {
+        id_names.push(s.as_str());
+    }
+    if let Some(cl) = &opts.cluster_col {
+        id_names.push(cl.as_str());
+    }
+
+    let cc = table.extract_complete_cases(&num_names, &id_names)?;
+    map.insert(
+        "n_dropped_missing".to_string(),
+        JsonValue::Number(cc.n_dropped as f64),
+    );
+    if let Some(yv) = cc.numeric.get(y_name) {
+        map.insert("y".to_string(), f64_slice_to_json(yv));
+    }
+    if !opts.d_cols.is_empty() {
+        let mut d_arr = Vec::with_capacity(opts.d_cols.len());
+        for name in &opts.d_cols {
+            if let Some(col) = cc.numeric.get(name) {
+                d_arr.push(f64_slice_to_json(col));
+            }
+        }
+        map.insert("d_cols".to_string(), JsonValue::Array(d_arr));
+    }
+
+    let raw_x: Vec<Vec<f64>> = x_names
+        .iter()
+        .filter_map(|name| cc.numeric.get(name).cloned())
+        .collect();
+    let final_x = if let Some(deg) = opts.poly_degree {
+        let bcfg = BasisConfig {
+            poly_degree: deg,
+            ..BasisConfig::default()
+        };
+        expand_basis(&raw_x, &x_names, &bcfg)?.cols
+    } else {
+        raw_x
+    };
+    let x_arr: Vec<JsonValue> = final_x.iter().map(|c| f64_slice_to_json(c)).collect();
     map.insert("x_cols".to_string(), JsonValue::Array(x_arr));
+
     if !opts.z_cols.is_empty() {
         let mut z_arr = Vec::with_capacity(opts.z_cols.len());
         for name in &opts.z_cols {
-            z_arr.push(f64_slice_to_json(&table.f64_column(name)?));
+            if let Some(col) = cc.numeric.get(name) {
+                z_arr.push(f64_slice_to_json(col));
+            }
         }
         map.insert("z_cols".to_string(), JsonValue::Array(z_arr));
     }
     if !opts.ctrl_cols.is_empty() {
         let mut c_arr = Vec::with_capacity(opts.ctrl_cols.len());
         for name in &opts.ctrl_cols {
-            c_arr.push(f64_slice_to_json(&table.f64_column(name)?));
+            if let Some(col) = cc.numeric.get(name) {
+                c_arr.push(f64_slice_to_json(col));
+            }
         }
         map.insert("controls".to_string(), JsonValue::Array(c_arr));
     }
     if !opts.fe_cols.is_empty() {
         let mut fe_arr = Vec::with_capacity(opts.fe_cols.len());
         for name in &opts.fe_cols {
-            fe_arr.push(usize_slice_to_json(&table.id_column(name)?));
+            if let Some(col) = cc.ids.get(name) {
+                fe_arr.push(usize_slice_to_json(col));
+            }
         }
         map.insert("fe_ids".to_string(), JsonValue::Array(fe_arr));
     }
     if let Some(cl_name) = &opts.cluster_col {
-        map.insert(
-            "clusters".to_string(),
-            usize_slice_to_json(&table.id_column(cl_name)?),
-        );
+        if let Some(col) = cc.ids.get(cl_name) {
+            map.insert("clusters".to_string(), usize_slice_to_json(col));
+        }
     }
     Ok(JsonValue::Object(map))
 }
@@ -326,14 +390,21 @@ fn extract_opt_fe(obj: &JsonValue) -> Result<Option<Vec<Vec<usize>>>> {
     Ok(Some(out))
 }
 
-fn parse_vce(s: Option<&str>) -> Result<VceType> {
+fn parse_vce(s: Option<&str>, hac_lags: Option<usize>) -> Result<VceType> {
     match s.unwrap_or("hc1").to_lowercase().as_str() {
         "ols" | "homoskedastic" | "iid" => Ok(VceType::Homoskedastic),
         "hc0" | "robust" => Ok(VceType::Hc0),
         "hc1" => Ok(VceType::Hc1),
         "hc2" => Ok(VceType::Hc2),
         "hc3" => Ok(VceType::Hc3),
-        "cluster" => Ok(VceType::Cluster),
+        "cluster" | "crv1" | "cr1" => Ok(VceType::Cluster),
+        "crv2" | "cr2" => Ok(VceType::Crv2),
+        "crv3" | "cr3" => Ok(VceType::Crv3),
+        "hac" | "nw" | "newey_west" => Ok(VceType::Hac { lags: hac_lags }),
+        "bootstrap" | "wild" | "wild_bootstrap" => Ok(VceType::WildBootstrap {
+            reps: 499,
+            seed: 42,
+        }),
         other => Err(PdslassoError::InvalidInput(format!(
             "unknown vce '{other}'"
         ))),
@@ -624,7 +695,7 @@ fn run_pds(payload: &JsonValue, opts: &CliOpts, default_method: PdsMethod) -> Re
         .as_deref()
         .or_else(|| payload.get("vce").and_then(JsonValue::as_str))
     {
-        Some(v) => parse_vce(Some(v))?,
+        Some(v) => parse_vce(Some(v), opts.hac_lags)?,
         None => {
             if clusters.is_some() {
                 VceType::Cluster
@@ -714,7 +785,7 @@ fn run_ds_glm(payload: &JsonValue, opts: &CliOpts, family: DsGlmFamily) -> Resul
         .as_deref()
         .or_else(|| payload.get("vce").and_then(JsonValue::as_str))
     {
-        Some(v) => parse_vce(Some(v))?,
+        Some(v) => parse_vce(Some(v), opts.hac_lags)?,
         None => {
             if clusters.is_some() {
                 VceType::Cluster
@@ -824,7 +895,7 @@ fn run_ivlasso(
         .as_deref()
         .or_else(|| payload.get("vce").and_then(JsonValue::as_str))
     {
-        Some(v) => parse_vce(Some(v))?,
+        Some(v) => parse_vce(Some(v), opts.hac_lags)?,
         None => {
             if clusters.is_some() {
                 VceType::Cluster
@@ -1012,7 +1083,7 @@ fn run_ddml(payload: &JsonValue, opts: &CliOpts) -> Result<JsonValue> {
         .as_deref()
         .or_else(|| payload.get("vce").and_then(JsonValue::as_str))
     {
-        Some(v) => parse_vce(Some(v))?,
+        Some(v) => parse_vce(Some(v), opts.hac_lags)?,
         None => {
             if clusters.is_some() {
                 VceType::Cluster
@@ -1221,7 +1292,9 @@ fn help_text() -> String {
         "      --controls <...>  Unpenalized always-included control columns (CSV)",
         "      --fe <F1,F2,...>  Fixed-effect ID columns to absorb (CSV)",
         "      --cluster <COL>   Cluster ID column (CSV)",
-        "      --vce <TYPE>      ols | hc0 | hc1 | hc2 | hc3 | cluster",
+        "      --vce <TYPE>      ols | hc0 | hc1 | hc2 | hc3 | cluster | crv2 | crv3 | hac | wild",
+        "      --hac-lags <L>    Newey-West lag truncation for --vce hac",
+        "      --poly <DEG>      Auto-expand CSV controls into poly+spline+interaction basis",
         "      --method <M>      Estimator / model / learner variant",
         "      --lambda <VAL>    Explicit regularization parameter for lasso2",
         "      --alpha <VAL>     Elastic Net L1 ratio in [0, 1]",
