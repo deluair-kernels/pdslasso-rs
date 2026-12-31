@@ -1,0 +1,53 @@
+{
+  "repo": "pdslasso-rs",
+  "crate": "pdslasso",
+  "domain": "econometrics",
+  "measured_at_utc": "2026-12-31T01:51:32Z",
+  "primary_host": "m5",
+  "workload": "Full suite (n=2000,p=300 Lasso/ElasticNet/rlasso; n=1500,p=200 dsregress; n=1200,p=80 dslogit & dspois; n=1500,p_x=100,p_z=60 ivlasso+CHS; n=1500,p=20 5-fold multi-learner NNLS ddml PLR)",
+  "engines": {
+    "rust_m5": {
+      "median_ms": 1061.5,
+      "scale_ms_median": 1061.5,
+      "peak_rss_mib": 162.172
+    },
+    "rust_1t_m5": {
+      "median_ms": 1245.88,
+      "scale_ms_median": 1245.88,
+      "peak_rss_mib": 128.031
+    },
+    "python_m5": {
+      "median_ms": 3280.443,
+      "scale_ms_median": 3280.443,
+      "peak_rss_mib": 460.5
+    }
+  },
+  "speedups": {
+    "rust_vs_python": 3.09,
+    "rust_1t_vs_python": 2.63,
+    "ddml_mt_vs_1t": 8.54
+  },
+  "ddml_threading": {
+    "threads_1_ms": 1273.99,
+    "threads_multi_ms": 149.188,
+    "threads_used_multi": 10,
+    "max_abs_diff_t1_vs_mt": 0.0
+  },
+  "parity": {
+    "max_abs_diff": 1.724488725776685e-08,
+    "max_rel_diff": 0.0004440892098500626,
+    "max_kkt_violation": 4.413136522884997e-15,
+    "worst_metric": "r.dspois.se",
+    "checks_count": 17,
+    "r_verified": true,
+    "causal_recovery": {
+      "dsregress_est": 1.761153,
+      "dsregress_true": 1.75,
+      "ivlasso_est": 1.622776,
+      "ivlasso_true": 1.6,
+      "ddml_rust_est": 2.050446,
+      "ddml_python_est": 1.99163,
+      "ddml_true": 2.0
+    }
+  }
+}
